@@ -1,0 +1,4286 @@
+From 575a3781b8c36ac2e4332efb2aa05f5e068f6333 Mon Sep 17 00:00:00 2001
+From: Nguyen <reddragon28012005@gmail.com>
+Date: Thu, 3 Dec 2026 00:26:13 +0000
+Subject: [PATCH 1/3] feat(backend-auth): harden auth APIs with scrypt hashing,
+ bearer sessions, validation and tests
+
+---
+ .../backend-api/auth.test.js                  | 324 ++++++++++++++++++
+ .../backend-api/authService.js                | 252 ++++++++++++++
+ lltmobile-app-trai-cay-ai/backend-api/db.json | 312 ++++++++---------
+ .../backend-api/package.json                  |   3 +-
+ .../backend-api/server.js                     | 287 +++++++++++++---
+ 5 files changed, 978 insertions(+), 200 deletions(-)
+ create mode 100644 lltmobile-app-trai-cay-ai/backend-api/auth.test.js
+ create mode 100644 lltmobile-app-trai-cay-ai/backend-api/authService.js
+
+diff --git a/lltmobile-app-trai-cay-ai/backend-api/auth.test.js b/lltmobile-app-trai-cay-ai/backend-api/auth.test.js
+new file mode 100644
+index 0000000..9f8b59b
+--- /dev/null
++++ b/lltmobile-app-trai-cay-ai/backend-api/auth.test.js
+@@ -0,0 +1,324 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++
++const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'freshcut-auth-test-'));
++const tempDbPath = path.join(tempDir, 'db.json');
++fs.copyFileSync(path.join(__dirname, 'db.json'), tempDbPath);
++
++process.env.DB_FILE = tempDbPath;
++process.env.PORT = '0';
++
++const { server } = require('./server');
++
++let baseUrl = '';
++
++async function reqJson(method, endpoint, body, token) {
++  const headers = { 'Content-Type': 'application/json' };
++  if (token) headers.Authorization = `Bearer ${token}`;
++  const res = await fetch(`${baseUrl}${endpoint}`, {
++    method,
++    headers,
++    body: body !== undefined ? JSON.stringify(body) : undefined
++  });
++  const data = await res.json();
++  return { status: res.status, data, headers: res.headers };
++}
++
++test.before(async () => {
++  await new Promise((resolve) => {
++    server.listen(0, '127.0.0.1', () => {
++      const addr = server.address();
++      baseUrl = `http://127.0.0.1:${addr.port}`;
++      resolve();
++    });
++  });
++});
++
++test.after(async () => {
++  await new Promise((resolve) => server.close(resolve));
++  fs.rmSync(tempDir, { recursive: true, force: true });
++});
++
++test('1. Login: valid customer succeeds, returns token & sanitized user without password', async () => {
++  const res = await reqJson('POST', '/api/auth/login', {
++    email: 'buu@foodapp.vn',
++    password: '123456'
++  });
++  assert.equal(res.status, 200);
++  assert.equal(res.data.success, true);
++  assert.equal(res.data.role, 'CUSTOMER');
++  assert.ok(typeof res.data.token === 'string' && res.data.token.length > 20);
++  assert.equal(res.data.user.email, 'buu@foodapp.vn');
++  assert.equal(res.data.user.password, undefined);
++  assert.equal(res.data.user.passwordHash, undefined);
++
++  // Verify db.json migrated away from plaintext passwords
++  const storedDb = JSON.parse(fs.readFileSync(tempDbPath, 'utf8'));
++  for (const u of storedDb.users) {
++    assert.equal(u.password, undefined, 'Plaintext password must not remain in db.json');
++    assert.ok(u.passwordHash && u.passwordHash.startsWith('scrypt$'));
++  }
++});
++
++test('2. Login: wrong password, unregistered email, and empty fields are rejected', async () => {
++  const wrongPass = await reqJson('POST', '/api/auth/login', {
++    email: 'buu@foodapp.vn',
++    password: 'wrongpassword'
++  });
++  assert.equal(wrongPass.status, 401);
++  assert.equal(wrongPass.data.success, false);
++
++  const unknownUser = await reqJson('POST', '/api/auth/login', {
++    email: 'khongtontai@example.com',
++    password: '123456'
++  });
++  assert.equal(unknownUser.status, 401);
++  assert.equal(unknownUser.data.success, false);
++
++  const emptyEmail = await reqJson('POST', '/api/auth/login', {
++    email: '',
++    password: '123456'
++  });
++  assert.equal(emptyEmail.status, 400);
++
++  const emptyPass = await reqJson('POST', '/api/auth/login', {
++    email: 'buu@foodapp.vn',
++    password: ''
++  });
++  assert.equal(emptyPass.status, 400);
++});
++
++test('3. Login: Admin succeeds with valid credentials and fails with wrong password', async () => {
++  const badAdmin = await reqJson('POST', '/api/auth/login', {
++    email: 'admin@fruit.vn',
++    password: 'wrong'
++  });
++  assert.equal(badAdmin.status, 401);
++
++  const goodAdmin = await reqJson('POST', '/api/auth/login', {
++    email: 'admin@fruit.vn',
++    password: 'admin123'
++  });
++  assert.equal(goodAdmin.status, 200);
++  assert.equal(goodAdmin.data.role, 'ADMIN');
++  assert.ok(goodAdmin.data.token);
++
++  const me = await reqJson('GET', '/api/auth/me', undefined, goodAdmin.data.token);
++  assert.equal(me.status, 200);
++  assert.equal(me.data.role, 'ADMIN');
++  assert.ok(typeof me.data.expiresAt === 'number' && me.data.expiresAt > Date.now());
++
++  const meNoToken = await reqJson('GET', '/api/auth/me');
++  assert.equal(meNoToken.status, 401);
++
++  const meTampered = await reqJson('GET', '/api/auth/me', undefined, `${goodAdmin.data.token}tampered`);
++  assert.equal(meTampered.status, 401);
++});
++
++test('4. Register: validates inputs, blocks duplicates & role escalation, persists hashed user', async () => {
++  const invalidEmail = await reqJson('POST', '/api/auth/register', {
++    name: 'Nguyen Van A',
++    email: 'sai-dinh-dang',
++    phone: '0901234567',
++    password: 'password123'
++  });
++  assert.equal(invalidEmail.status, 400);
++
++  const missingName = await reqJson('POST', '/api/auth/register', {
++    name: '',
++    email: 'newuser@example.com',
++    phone: '0901234567',
++    password: 'password123'
++  });
++  assert.equal(missingName.status, 400);
++
++  const badPhone = await reqJson('POST', '/api/auth/register', {
++    name: 'Nguyen Van A',
++    email: 'newuser@example.com',
++    phone: '123',
++    password: 'password123'
++  });
++  assert.equal(badPhone.status, 400);
++
++  const weakPass = await reqJson('POST', '/api/auth/register', {
++    name: 'Nguyen Van A',
++    email: 'newuser@example.com',
++    phone: '0901234567',
++    password: '123'
++  });
++  assert.equal(weakPass.status, 400);
++
++  // Attempt to register with role: ADMIN must still be forced to CUSTOMER
++  const created = await reqJson('POST', '/api/auth/register', {
++    name: 'Nguyen Thanh Vien 1',
++    email: 'Nguyen1@Example.com',
++    phone: '0901234567',
++    password: 'matkhaumoi1',
++    role: 'ADMIN'
++  });
++  assert.equal(created.status, 201);
++  assert.equal(created.data.success, true);
++  assert.equal(created.data.role, 'CUSTOMER');
++  assert.equal(created.data.user.role, 'CUSTOMER');
++  assert.equal(created.data.user.email, 'nguyen1@example.com');
++  assert.equal(created.data.user.password, undefined);
++  assert.equal(created.data.user.passwordHash, undefined);
++  assert.ok(created.data.token);
++
++  // Duplicate email must be rejected with 409 and must NOT overwrite existing user
++  const dup = await reqJson('POST', '/api/auth/register', {
++    name: 'Hacker',
++    email: 'nguyen1@example.com',
++    phone: '0999999999',
++    password: 'hackedpassword'
++  });
++  assert.equal(dup.status, 409);
++
++  // Registering with existing admin email must also be rejected with 409
++  const dupAdmin = await reqJson('POST', '/api/auth/register', {
++    name: 'Fake Admin',
++    email: 'admin@fruit.vn',
++    phone: '0911111111',
++    password: 'password123'
++  });
++  assert.equal(dupAdmin.status, 409);
++
++  // Original password must still work; hacker password must fail
++  const loginOrig = await reqJson('POST', '/api/auth/login', {
++    email: 'nguyen1@example.com',
++    password: 'matkhaumoi1'
++  });
++  assert.equal(loginOrig.status, 200);
++
++  const loginHack = await reqJson('POST', '/api/auth/login', {
++    email: 'nguyen1@example.com',
++    password: 'hackedpassword'
++  });
++  assert.equal(loginHack.status, 401);
++});
++
++test('5. Change Password: enforces auth, verifies current password, blocks targeting other accounts', async () => {
++  // Unauthenticated request rejected
++  const unauth = await reqJson('PUT', '/api/auth/password', {
++    currentPassword: '123456',
++    newPassword: 'newpassword99'
++  });
++  assert.equal(unauth.status, 401);
++
++  // Login as nguyen1@example.com
++  const login = await reqJson('POST', '/api/auth/login', {
++    email: 'nguyen1@example.com',
++    password: 'matkhaumoi1'
++  });
++  assert.equal(login.status, 200);
++  const token = login.data.token;
++
++  // Trying to change another user's password must fail with 403
++  const otherUser = await reqJson(
++    'PUT',
++    '/api/auth/password',
++    {
++      email: 'buu@foodapp.vn',
++      currentPassword: 'matkhaumoi1',
++      newPassword: 'newpassword99'
++    },
++    token
++  );
++  assert.equal(otherUser.status, 403);
++
++  // Wrong current password must fail with 401
++  const wrongOld = await reqJson(
++    'PUT',
++    '/api/auth/password',
++    {
++      currentPassword: 'saimatkhaucu',
++      newPassword: 'newpassword99'
++    },
++    token
++  );
++  assert.equal(wrongOld.status, 401);
++
++  // Weak new password must fail with 400
++  const weakNew = await reqJson(
++    'PUT',
++    '/api/auth/password',
++    {
++      currentPassword: 'matkhaumoi1',
++      newPassword: '123'
++    },
++    token
++  );
++  assert.equal(weakNew.status, 400);
++
++  // Valid password change succeeds and rotates token
++  const changed = await reqJson(
++    'PUT',
++    '/api/auth/password',
++    {
++      currentPassword: 'matkhaumoi1',
++      newPassword: 'newpassword99'
++    },
++    token
++  );
++  assert.equal(changed.status, 200);
++  assert.equal(changed.data.success, true);
++  assert.ok(changed.data.token && changed.data.token !== token);
++
++  // Old password no longer works
++  const oldLogin = await reqJson('POST', '/api/auth/login', {
++    email: 'nguyen1@example.com',
++    password: 'matkhaumoi1'
++  });
++  assert.equal(oldLogin.status, 401);
++
++  // New password works
++  const newLogin = await reqJson('POST', '/api/auth/login', {
++    email: 'nguyen1@example.com',
++    password: 'newpassword99'
++  });
++  assert.equal(newLogin.status, 200);
++
++  // Other customer account (buu@foodapp.vn) is completely unaffected
++  const buuLogin = await reqJson('POST', '/api/auth/login', {
++    email: 'buu@foodapp.vn',
++    password: '123456'
++  });
++  assert.equal(buuLogin.status, 200);
++});
++
++test('6. Logout revokes session token on server', async () => {
++  const login = await reqJson('POST', '/api/auth/login', {
++    email: 'buu@foodapp.vn',
++    password: '123456'
++  });
++  const token = login.data.token;
++
++  const meBefore = await reqJson('GET', '/api/auth/me', undefined, token);
++  assert.equal(meBefore.status, 200);
++
++  const logout = await reqJson('POST', '/api/auth/logout', {}, token);
++  assert.equal(logout.status, 200);
++
++  const meAfter = await reqJson('GET', '/api/auth/me', undefined, token);
++  assert.equal(meAfter.status, 401);
++});
++
++test('7. Non-Auth APIs (fruits, orders, store, health) remain intact for Members 2, 3, 4', async () => {
++  const health = await reqJson('GET', '/api/health');
++  assert.equal(health.status, 200);
++
++  const fruits = await reqJson('GET', '/api/fruits');
++  assert.equal(fruits.status, 200);
++  assert.ok(Array.isArray(fruits.data.data) && fruits.data.data.length >= 9);
++
++  const orders = await reqJson('GET', '/api/orders');
++  assert.equal(orders.status, 200);
++  assert.ok(Array.isArray(orders.data.data));
++
++  const store = await reqJson('GET', '/api/store');
++  assert.equal(store.status, 200);
++  assert.equal(store.data.data.name, 'Quán Trái Cây Cắt Sẵn FreshCut');
++});
+diff --git a/lltmobile-app-trai-cay-ai/backend-api/authService.js b/lltmobile-app-trai-cay-ai/backend-api/authService.js
+new file mode 100644
+index 0000000..d22ec66
+--- /dev/null
++++ b/lltmobile-app-trai-cay-ai/backend-api/authService.js
+@@ -0,0 +1,252 @@
++const crypto = require('crypto');
++
++const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 giờ
++const SESSION_SECRET =
++  process.env.AUTH_SESSION_SECRET && process.env.AUTH_SESSION_SECRET.trim().length >= 16
++    ? process.env.AUTH_SESSION_SECRET.trim()
++    : crypto.randomBytes(32).toString('hex');
++
++const EMAIL_REGEX = /^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
++const PHONE_DIGITS_REGEX = /^\+?[0-9]{9,15}$/;
++
++function normalizeEmail(email) {
++  return String(email || '').trim().toLowerCase();
++}
++
++function validateName(name) {
++  const trimmed = String(name || '').trim();
++  if (!trimmed) return 'Vui lòng nhập họ và tên';
++  if (trimmed.length < 2) return 'Họ và tên phải có ít nhất 2 ký tự';
++  if (trimmed.length > 80) return 'Họ và tên quá dài (tối đa 80 ký tự)';
++  return null;
++}
++
++function validateEmail(email, allowAdminAlias = false) {
++  const normalized = normalizeEmail(email);
++  if (!normalized) return 'Vui lòng nhập email tài khoản';
++  if (allowAdminAlias && normalized === 'admin') return null;
++  if (!EMAIL_REGEX.test(normalized)) return 'Email không đúng định dạng';
++  return null;
++}
++
++function validatePhone(phone) {
++  const trimmed = String(phone || '').trim();
++  if (!trimmed) return null; // Số điện thoại có thể để trống khi đăng ký nhanh
++  const compact = trimmed.replace(/[ .()-]/g, '');
++  if (!PHONE_DIGITS_REGEX.test(compact)) {
++    return 'Số điện thoại không hợp lệ (9-15 chữ số)';
++  }
++  return null;
++}
++
++function validatePassword(password, fieldLabel = 'Mật khẩu') {
++  const raw = String(password || '');
++  if (!raw.trim()) return `Vui lòng nhập ${fieldLabel.toLowerCase()}`;
++  if (raw.length < 6) return `${fieldLabel} phải có ít nhất 6 ký tự`;
++  if (raw.length > 64) return `${fieldLabel} tối đa 64 ký tự`;
++  if (raw !== raw.trim()) return `${fieldLabel} không được chứa khoảng trắng ở đầu hoặc cuối`;
++  return null;
++}
++
++function hashPassword(plainPassword) {
++  const salt = crypto.randomBytes(16).toString('hex');
++  const derived = crypto.scryptSync(String(plainPassword), salt, 64).toString('hex');
++  return `scrypt$${salt}$${derived}`;
++}
++
++function timingSafeStringEqual(a, b) {
++  const hashA = crypto.createHash('sha256').update(String(a)).digest();
++  const hashB = crypto.createHash('sha256').update(String(b)).digest();
++  return crypto.timingSafeEqual(hashA, hashB);
++}
++
++/**
++ * Xác thực mật khẩu theo hash scrypt; hỗ trợ chuyển đổi an toàn
++ * cho dữ liệu demo cũ còn lưu plaintext trong db.json.
++ */
++function verifyPassword(plainPassword, user) {
++  if (!user || typeof plainPassword !== 'string' || plainPassword.length === 0) {
++    return { valid: false, needsMigration: false };
++  }
++
++  if (typeof user.passwordHash === 'string' && user.passwordHash.startsWith('scrypt$')) {
++    const parts = user.passwordHash.split('$');
++    if (parts.length !== 3) return { valid: false, needsMigration: false };
++    const [, salt, storedHex] = parts;
++    try {
++      const derived = crypto.scryptSync(plainPassword, salt, 64);
++      const storedBuf = Buffer.from(storedHex, 'hex');
++      if (derived.length !== storedBuf.length) {
++        return { valid: false, needsMigration: false };
++      }
++      return { valid: crypto.timingSafeEqual(derived, storedBuf), needsMigration: false };
++    } catch {
++      return { valid: false, needsMigration: false };
++    }
++  }
++
++  // Tương thích ngược với tài khoản seed cũ của nhóm trong db.json (tự động nâng cấp lên scrypt)
++  if (typeof user.password === 'string' && user.password.length > 0) {
++    const valid = timingSafeStringEqual(plainPassword, user.password);
++    return { valid, needsMigration: valid };
++  }
++
++  return { valid: false, needsMigration: false };
++}
++
++function migrateLegacyUsers(users) {
++  let changed = false;
++  if (!Array.isArray(users)) return false;
++  for (const user of users) {
++    if (user && typeof user.password === 'string' && user.password.length > 0) {
++      if (!user.passwordHash) {
++        user.passwordHash = hashPassword(user.password);
++      }
++      delete user.password;
++      changed = true;
++    }
++  }
++  return changed;
++}
++
++function sanitizeUser(user) {
++  if (!user) return null;
++  return {
++    name: user.name || 'Khách hàng',
++    email: user.email || '',
++    phone: user.phone || '',
++    role: user.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER',
++    address: user.address || ''
++  };
++}
++
++function createSessionStore() {
++  const activeSessions = new Map();
++
++  function signPayload(payloadB64) {
++    return crypto
++      .createHmac('sha256', SESSION_SECRET)
++      .update(payloadB64)
++      .digest('base64url');
++  }
++
++  function issueToken(user) {
++    const sid = crypto.randomBytes(18).toString('hex');
++    const now = Date.now();
++    const exp = now + SESSION_TTL_MS;
++    const email = normalizeEmail(user.email);
++    const role = user.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER';
++
++    const payload = { sid, email, role, iat: now, exp };
++    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
++    const signature = signPayload(payloadB64);
++    const token = `${payloadB64}.${signature}`;
++
++    activeSessions.set(sid, { sid, email, role, exp });
++    return { token, sid, expiresAt: exp };
++  }
++
++  function extractBearerToken(authHeader) {
++    if (typeof authHeader !== 'string') return null;
++    const match = authHeader.trim().match(/^Bearer\s+(.+)$/i);
++    return match ? match[1].trim() : null;
++  }
++
++  function verifyAuthHeader(authHeader, users) {
++    const token = extractBearerToken(authHeader);
++    if (!token) {
++      return { ok: false, status: 401, message: 'Vui lòng đăng nhập để tiếp tục!' };
++    }
++
++    const parts = token.split('.');
++    if (parts.length !== 2) {
++      return { ok: false, status: 401, message: 'Phiên đăng nhập không hợp lệ!' };
++    }
++
++    const [payloadB64, signature] = parts;
++    const expectedSig = signPayload(payloadB64);
++    if (!timingSafeStringEqual(signature, expectedSig)) {
++      return { ok: false, status: 401, message: 'Phiên đăng nhập không hợp lệ!' };
++    }
++
++    let payload;
++    try {
++      payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
++    } catch {
++      return { ok: false, status: 401, message: 'Phiên đăng nhập bị lỗi!' };
++    }
++
++    if (!payload || !payload.sid || !payload.email || !payload.exp) {
++      return { ok: false, status: 401, message: 'Phiên đăng nhập không hợp lệ!' };
++    }
++
++    const session = activeSessions.get(payload.sid);
++    if (!session || session.exp < Date.now() || payload.exp < Date.now()) {
++      activeSessions.delete(payload.sid);
++      return { ok: false, status: 401, message: 'Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại!' };
++    }
++
++    const user = Array.isArray(users)
++      ? users.find((u) => normalizeEmail(u.email) === session.email)
++      : null;
++
++    if (!user) {
++      activeSessions.delete(payload.sid);
++      return { ok: false, status: 401, message: 'Tài khoản không còn tồn tại!' };
++    }
++
++    return {
++      ok: true,
++      sid: session.sid,
++      email: session.email,
++      role: user.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER',
++      expiresAt: session.exp,
++      user
++    };
++  }
++
++  function revokeAuthHeader(authHeader) {
++    const token = extractBearerToken(authHeader);
++    if (!token) return false;
++    const parts = token.split('.');
++    if (parts.length !== 2) return false;
++    try {
++      const payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
++      if (payload && payload.sid) {
++        return activeSessions.delete(payload.sid);
++      }
++    } catch {
++      // ignore malformed token on logout
++    }
++    return false;
++  }
++
++  function revokeAllForEmail(email, keepSid = null) {
++    const normalized = normalizeEmail(email);
++    for (const [sid, session] of activeSessions.entries()) {
++      if (session.email === normalized && sid !== keepSid) {
++        activeSessions.delete(sid);
++      }
++    }
++  }
++
++  return {
++    issueToken,
++    verifyAuthHeader,
++    revokeAuthHeader,
++    revokeAllForEmail
++  };
++}
++
++module.exports = {
++  normalizeEmail,
++  validateName,
++  validateEmail,
++  validatePhone,
++  validatePassword,
++  hashPassword,
++  verifyPassword,
++  migrateLegacyUsers,
++  sanitizeUser,
++  createSessionStore
++};
+diff --git a/lltmobile-app-trai-cay-ai/backend-api/db.json b/lltmobile-app-trai-cay-ai/backend-api/db.json
+index 4a2c5f1..8aba8d6 100644
+--- a/lltmobile-app-trai-cay-ai/backend-api/db.json
++++ b/lltmobile-app-trai-cay-ai/backend-api/db.json
+@@ -1,157 +1,157 @@
+-{
+-  "store": {
+-    "name": "Quán Trái Cây Cắt Sẵn FreshCut",
+-    "address": "123 Nguyễn Văn Cừ, Quận 5, TP.HCM",
+-    "phone": "0352847621",
+-    "deliveryFee": 15000,
+-    "isOpen": true
+-  },
+-  "users": [
+-    {
+-      "name": "Admin Quản Trị",
+-      "email": "admin@fruit.vn",
+-      "phone": "0352847621",
+-      "password": "admin123",
+-      "role": "ADMIN"
+-    },
+-    {
+-      "name": "Pham Ngoc Thanh Phong",
+-      "email": "buu@foodapp.vn",
+-      "phone": "0352847621",
+-      "password": "123456",
+-      "role": "CUSTOMER"
+-    },
+-    {
+-      "name": "pham ngoc thanh phong",
+-      "email": "sphong2161857@gmail.com",
+-      "phone": "0352947621",
+-      "password": "123456",
+-      "role": "CUSTOMER"
+-    }
+-  ],
+-  "fruits": [
+-    {
+-      "id": "fr1",
+-      "name": "Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)",
+-      "category": "Hộp cắt sẵn",
+-      "price": 45000,
+-      "rating": "4.9",
+-      "description": "Xoài chín tới dẻo thơm hoặc xoài keo giòn chua ngọt, gọt vỏ cắt miếng sẵn, tặng kèm hũ muối tôm Tây Ninh & mắm đường.",
+-      "emoji": "🥭"
+-    },
+-    {
+-      "id": "fr2",
+-      "name": "Hộp Dưa Hấu Không Hạt Ướp Lạnh (450g)",
+-      "category": "Hộp cắt sẵn",
+-      "price": 35000,
+-      "rating": "4.9",
+-      "description": "Dưa hấu đỏ mọng ngọt lịm, không hạt, cắt miếng vuông vừa ăn, ướp lạnh mát sảng khoái kèm nĩa và muối ớt.",
+-      "emoji": "🍉"
+-    },
+-    {
+-      "id": "fr3",
+-      "name": "Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)",
+-      "category": "Mix thập cẩm",
+-      "price": 75000,
+-      "rating": "5.0",
+-      "description": "Kết hợp 5 loại trái cây tươi: Xoài keo, Dưa hấu, Dứa mật, Ổi nữ hoàng và Thanh long đỏ, kèm 2 loại muối chấm.",
+-      "emoji": "🍍"
+-    },
+-    {
+-      "id": "fr4",
+-      "name": "Hộp Dâu Tây Đà Lạt & Nho Xanh (350g)",
+-      "category": "Mix thập cẩm",
+-      "price": 69000,
+-      "rating": "4.9",
+-      "description": "Dâu tây Đà Lạt mọng đỏ chua ngọt dịu nhẹ kết hợp nho xanh không hạt giòn tan, rửa sạch bằng nước lọc RO.",
+-      "emoji": "🍓"
+-    },
+-    {
+-      "id": "fr5",
+-      "name": "Hộp Kiwi Vàng & Táo Envy Cắt Sẵn (400g)",
+-      "category": "Mix thập cẩm",
+-      "price": 79000,
+-      "rating": "4.8",
+-      "description": "Kiwi vàng New Zealand giàu Vitamin C mix cùng táo Envy Mỹ giòn ngọt, gọt sẵn đóng hộp tiện lợi.",
+-      "emoji": "🥝"
+-    },
+-    {
+-      "id": "fr6",
+-      "name": "Hộp Ổi Hồng & Mận An Phước Giòn Ngọt",
+-      "category": "Hộp cắt sẵn",
+-      "price": 35000,
+-      "rating": "4.8",
+-      "description": "Ổi hồng nữ hoàng bỏ ruột giòn rụm cùng mận An Phước ngọt thanh, tặng kèm muối ớt xanh chấm cực cuốn.",
+-      "emoji": "🍑"
+-    },
+-    {
+-      "id": "fr7",
+-      "name": "Tô Trái Cây Dầm Sữa Chua Hy Lạp",
+-      "category": "Trái cây dầm",
+-      "price": 55000,
+-      "rating": "4.9",
+-      "description": "Bơ sáp, dâu tây, xoài chín, chuối và thanh long dầm cùng sữa chua Hy Lạp sánh mịn, rắc hạt granola & hạnh nhân.",
+-      "emoji": "🥑"
+-    },
+-    {
+-      "id": "fr8",
+-      "name": "Trái Cây Tô Dầm Sữa Đặc Đá Tuyết",
+-      "category": "Trái cây dầm",
+-      "price": 45000,
+-      "rating": "4.8",
+-      "description": "Đầy ắp 7 loại trái cây tươi theo mùa dầm sữa đặc, cốt dừa béo ngậy và trân châu trắng giòn dai.",
+-      "emoji": "🍧"
+-    },
+-    {
+-      "id": "fr9",
+-      "name": "Nước Ép Cam Tươi & Dứa Mật Nguyên Chất",
+-      "category": "Nước ép tươi",
+-      "price": 38000,
+-      "rating": "4.9",
+-      "description": "Ép lạnh 100% từ cam vàng tươi và dứa mật nguyên chất, không đường hóa học, giữ trọn dưỡng chất.",
+-      "emoji": "🍊"
+-    }
+-  ],
+-  "orders": [
+-    {
+-      "orderId": "#FR-5638",
+-      "dateTime": "03/12/2026 - 01:09",
+-      "itemsSummary": "1x Tô Trái Cây Dầm Sữa Chua Hy Lạp\n1x Hộp Ổi Hồng & Mận An Phước Giòn Ngọt\n1x Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)\n1x Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)",
+-      "totalPrice": 225000,
+-      "address": "TP. Hồ Chí Minh",
+-      "status": "Đã thanh toán QR (FC3819)"
+-    },
+-    {
+-      "orderId": "#FR-2647",
+-      "dateTime": "03/12/2026 - 00:42",
+-      "itemsSummary": "1x Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)\n1x Hộp Dâu Tây Đà Lạt & Nho Xanh (350g)\n1x Hộp Kiwi Vàng & Táo Envy Cắt Sẵn (400g)\n2x Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)\n1x Hộp Dưa Hấu Không Hạt Ướp Lạnh (450g)",
+-      "totalPrice": 363000,
+-      "address": "TP. Hồ Chí Minh",
+-      "status": "Đã thanh toán QR (FC8056)"
+-    },
+-    {
+-      "orderId": "#FR-2825",
+-      "dateTime": "27/11/2026 - 02:33",
+-      "itemsSummary": "2x Hộp Ổi Hồng & Mận An Phước Giòn Ngọt\n1x Tô Trái Cây Dầm Sữa Chua Hy Lạp",
+-      "totalPrice": 140000,
+-      "address": "TP. Hồ Chí Minh",
+-      "status": "Đã thanh toán & Hoàn thành"
+-    },
+-    {
+-      "orderId": "#FR-2041",
+-      "dateTime": "17/11/2026 - 15:20",
+-      "itemsSummary": "1x Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)\n1x Tô Trái Cây Dầm Sữa Chua Hy Lạp",
+-      "totalPrice": 145000,
+-      "address": "TP. Hồ Chí Minh",
+-      "status": "Đã thanh toán (QR)"
+-    },
+-    {
+-      "orderId": "#FR-2035",
+-      "dateTime": "16/11/2026 - 10:05",
+-      "itemsSummary": "1x Hộp Dâu Tây Đà Lạt & Nho Xanh (350g)\n1x Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)",
+-      "totalPrice": 129000,
+-      "address": "TP. Hồ Chí Minh",
+-      "status": "Hoàn thành"
+-    }
+-  ]
++{
++  "store": {
++    "name": "Quán Trái Cây Cắt Sẵn FreshCut",
++    "address": "123 Nguyễn Văn Cừ, Quận 5, TP.HCM",
++    "phone": "0352847621",
++    "deliveryFee": 15000,
++    "isOpen": true
++  },
++  "users": [
++    {
++      "name": "Admin Quản Trị",
++      "email": "admin@fruit.vn",
++      "phone": "0352847621",
++      "role": "ADMIN",
++      "passwordHash": "scrypt$6523aa0b3bdfb063c41f3900c2cb549b$84c2918cba9b9cc809cff0f8b2745ed5500392e8aa3784049ac1a167c0eee1509b9604768c54f246224537571cfe9f5173737f9bf450d4a320a65d0862550407"
++    },
++    {
++      "name": "Pham Ngoc Thanh Phong",
++      "email": "buu@foodapp.vn",
++      "phone": "0352847621",
++      "role": "CUSTOMER",
++      "passwordHash": "scrypt$170ccb100551c83043cd72d07474d477$87e94053974c62b353ff03ee54046a4f6f5d7e3e33ef0f4d487131c575537281231c0f331a499d4f85471e721648df71f4bc133f589bae7e1302c8196add0f67"
++    },
++    {
++      "name": "pham ngoc thanh phong",
++      "email": "sphong2161857@gmail.com",
++      "phone": "0352947621",
++      "role": "CUSTOMER",
++      "passwordHash": "scrypt$bb2b66d256b6c764a13ad902fe9c303e$a4e7e9df8e41819c12bce379b65af58ceb8c77a5d8b8d570c7e1989a5703f44149cec2bdbd456301554126601fb3f59bd175fea44ef8300bc95d08cd14f0b285"
++    }
++  ],
++  "fruits": [
++    {
++      "id": "fr1",
++      "name": "Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)",
++      "category": "Hộp cắt sẵn",
++      "price": 45000,
++      "rating": "4.9",
++      "description": "Xoài chín tới dẻo thơm hoặc xoài keo giòn chua ngọt, gọt vỏ cắt miếng sẵn, tặng kèm hũ muối tôm Tây Ninh & mắm đường.",
++      "emoji": "🥭"
++    },
++    {
++      "id": "fr2",
++      "name": "Hộp Dưa Hấu Không Hạt Ướp Lạnh (450g)",
++      "category": "Hộp cắt sẵn",
++      "price": 35000,
++      "rating": "4.9",
++      "description": "Dưa hấu đỏ mọng ngọt lịm, không hạt, cắt miếng vuông vừa ăn, ướp lạnh mát sảng khoái kèm nĩa và muối ớt.",
++      "emoji": "🍉"
++    },
++    {
++      "id": "fr3",
++      "name": "Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)",
++      "category": "Mix thập cẩm",
++      "price": 75000,
++      "rating": "5.0",
++      "description": "Kết hợp 5 loại trái cây tươi: Xoài keo, Dưa hấu, Dứa mật, Ổi nữ hoàng và Thanh long đỏ, kèm 2 loại muối chấm.",
++      "emoji": "🍍"
++    },
++    {
++      "id": "fr4",
++      "name": "Hộp Dâu Tây Đà Lạt & Nho Xanh (350g)",
++      "category": "Mix thập cẩm",
++      "price": 69000,
++      "rating": "4.9",
++      "description": "Dâu tây Đà Lạt mọng đỏ chua ngọt dịu nhẹ kết hợp nho xanh không hạt giòn tan, rửa sạch bằng nước lọc RO.",
++      "emoji": "🍓"
++    },
++    {
++      "id": "fr5",
++      "name": "Hộp Kiwi Vàng & Táo Envy Cắt Sẵn (400g)",
++      "category": "Mix thập cẩm",
++      "price": 79000,
++      "rating": "4.8",
++      "description": "Kiwi vàng New Zealand giàu Vitamin C mix cùng táo Envy Mỹ giòn ngọt, gọt sẵn đóng hộp tiện lợi.",
++      "emoji": "🥝"
++    },
++    {
++      "id": "fr6",
++      "name": "Hộp Ổi Hồng & Mận An Phước Giòn Ngọt",
++      "category": "Hộp cắt sẵn",
++      "price": 35000,
++      "rating": "4.8",
++      "description": "Ổi hồng nữ hoàng bỏ ruột giòn rụm cùng mận An Phước ngọt thanh, tặng kèm muối ớt xanh chấm cực cuốn.",
++      "emoji": "🍑"
++    },
++    {
++      "id": "fr7",
++      "name": "Tô Trái Cây Dầm Sữa Chua Hy Lạp",
++      "category": "Trái cây dầm",
++      "price": 55000,
++      "rating": "4.9",
++      "description": "Bơ sáp, dâu tây, xoài chín, chuối và thanh long dầm cùng sữa chua Hy Lạp sánh mịn, rắc hạt granola & hạnh nhân.",
++      "emoji": "🥑"
++    },
++    {
++      "id": "fr8",
++      "name": "Trái Cây Tô Dầm Sữa Đặc Đá Tuyết",
++      "category": "Trái cây dầm",
++      "price": 45000,
++      "rating": "4.8",
++      "description": "Đầy ắp 7 loại trái cây tươi theo mùa dầm sữa đặc, cốt dừa béo ngậy và trân châu trắng giòn dai.",
++      "emoji": "🍧"
++    },
++    {
++      "id": "fr9",
++      "name": "Nước Ép Cam Tươi & Dứa Mật Nguyên Chất",
++      "category": "Nước ép tươi",
++      "price": 38000,
++      "rating": "4.9",
++      "description": "Ép lạnh 100% từ cam vàng tươi và dứa mật nguyên chất, không đường hóa học, giữ trọn dưỡng chất.",
++      "emoji": "🍊"
++    }
++  ],
++  "orders": [
++    {
++      "orderId": "#FR-5638",
++      "dateTime": "03/12/2026 - 01:09",
++      "itemsSummary": "1x Tô Trái Cây Dầm Sữa Chua Hy Lạp\n1x Hộp Ổi Hồng & Mận An Phước Giòn Ngọt\n1x Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)\n1x Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)",
++      "totalPrice": 225000,
++      "address": "TP. Hồ Chí Minh",
++      "status": "Đã thanh toán QR (FC3819)"
++    },
++    {
++      "orderId": "#FR-2647",
++      "dateTime": "03/12/2026 - 00:42",
++      "itemsSummary": "1x Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)\n1x Hộp Dâu Tây Đà Lạt & Nho Xanh (350g)\n1x Hộp Kiwi Vàng & Táo Envy Cắt Sẵn (400g)\n2x Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)\n1x Hộp Dưa Hấu Không Hạt Ướp Lạnh (450g)",
++      "totalPrice": 363000,
++      "address": "TP. Hồ Chí Minh",
++      "status": "Đã thanh toán QR (FC8056)"
++    },
++    {
++      "orderId": "#FR-2825",
++      "dateTime": "27/11/2026 - 02:33",
++      "itemsSummary": "2x Hộp Ổi Hồng & Mận An Phước Giòn Ngọt\n1x Tô Trái Cây Dầm Sữa Chua Hy Lạp",
++      "totalPrice": 140000,
++      "address": "TP. Hồ Chí Minh",
++      "status": "Đã thanh toán & Hoàn thành"
++    },
++    {
++      "orderId": "#FR-2041",
++      "dateTime": "17/11/2026 - 15:20",
++      "itemsSummary": "1x Khay Trái Cây Nhiệt Đới Mix 5 Vị (600g)\n1x Tô Trái Cây Dầm Sữa Chua Hy Lạp",
++      "totalPrice": 145000,
++      "address": "TP. Hồ Chí Minh",
++      "status": "Đã thanh toán (QR)"
++    },
++    {
++      "orderId": "#FR-2035",
++      "dateTime": "16/11/2026 - 10:05",
++      "itemsSummary": "1x Hộp Dâu Tây Đà Lạt & Nho Xanh (350g)\n1x Hộp Xoài Cát Hòa Lộc Cắt Sẵn (400g)",
++      "totalPrice": 129000,
++      "address": "TP. Hồ Chí Minh",
++      "status": "Hoàn thành"
++    }
++  ]
+ }
+\ No newline at end of file
+diff --git a/lltmobile-app-trai-cay-ai/backend-api/package.json b/lltmobile-app-trai-cay-ai/backend-api/package.json
+index 898d4f0..3114904 100644
+--- a/lltmobile-app-trai-cay-ai/backend-api/package.json
++++ b/lltmobile-app-trai-cay-ai/backend-api/package.json
+@@ -4,6 +4,7 @@
+   "description": "RESTful API Server cho Ung dung Quan Trai Cay Cat San (Android)",
+   "main": "server.js",
+   "scripts": {
+-    "start": "node server.js"
++    "start": "node server.js",
++    "test": "node --test auth.test.js"
+   }
+ }
+diff --git a/lltmobile-app-trai-cay-ai/backend-api/server.js b/lltmobile-app-trai-cay-ai/backend-api/server.js
+index 5b48d4e..30d3413 100644
+--- a/lltmobile-app-trai-cay-ai/backend-api/server.js
++++ b/lltmobile-app-trai-cay-ai/backend-api/server.js
+@@ -2,12 +2,16 @@ const http = require('http');
+ const fs = require('fs');
+ const path = require('path');
+ const url = require('url');
++const authService = require('./authService');
+ 
+-const PORT = 3000;
+-const DB_FILE = path.join(__dirname, 'db.json');
++const PORT = Number(process.env.PORT) || 3000;
++const DB_FILE = process.env.DB_FILE
++  ? path.resolve(process.env.DB_FILE)
++  : path.join(__dirname, 'db.json');
+ 
+ // Bộ nhớ lưu các giao dịch QR đang chờ Ngân hàng MB Bank / Admin xác nhận
+ const pendingPayments = {};
++const sessionStore = authService.createSessionStore();
+ 
+ const DEFAULT_DB = {
+   store: {
+@@ -138,13 +142,21 @@ const DEFAULT_DB = {
+ 
+ function loadDb() {
+   if (!fs.existsSync(DB_FILE)) {
+-    fs.writeFileSync(DB_FILE, JSON.stringify(DEFAULT_DB, null, 2), 'utf8');
+-    return JSON.parse(JSON.stringify(DEFAULT_DB));
++    const seeded = JSON.parse(JSON.stringify(DEFAULT_DB));
++    authService.migrateLegacyUsers(seeded.users);
++    fs.writeFileSync(DB_FILE, JSON.stringify(seeded, null, 2), 'utf8');
++    return seeded;
+   }
+   try {
+-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
++    const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
++    if (authService.migrateLegacyUsers(parsed.users)) {
++      saveDb(parsed);
++    }
++    return parsed;
+   } catch (e) {
+-    return JSON.parse(JSON.stringify(DEFAULT_DB));
++    const fallback = JSON.parse(JSON.stringify(DEFAULT_DB));
++    authService.migrateLegacyUsers(fallback.users);
++    return fallback;
+   }
+ }
+ 
+@@ -152,13 +164,23 @@ function saveDb(data) {
+   fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf8');
+ }
+ 
+-function sendJson(res, statusCode, payload) {
+-  res.writeHead(statusCode, {
++function sendJson(res, statusCode, payload, req) {
++  const headers = {
+     'Content-Type': 'application/json; charset=utf-8',
+-    'Access-Control-Allow-Origin': '*',
+     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+-    'Access-Control-Allow-Headers': 'Content-Type'
+-  });
++    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
++  };
++  const pathname = req ? url.parse(req.url || '').pathname || '' : '';
++  if (pathname.startsWith('/api/auth/')) {
++    const origin = req && req.headers ? req.headers.origin : '';
++    if (origin && /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(origin)) {
++      headers['Access-Control-Allow-Origin'] = origin;
++      headers['Vary'] = 'Origin';
++    }
++  } else {
++    headers['Access-Control-Allow-Origin'] = '*';
++  }
++  res.writeHead(statusCode, headers);
+   res.end(JSON.stringify(payload, null, 2));
+ }
+ 
+@@ -412,7 +434,7 @@ const server = http.createServer(async (req, res) => {
+   const method = req.method;
+ 
+   if (method === 'OPTIONS') {
+-    return sendJson(res, 200, { status: 'ok' });
++    return sendJson(res, 200, { status: 'ok' }, req);
+   }
+ 
+   // Giao diện Web Admin + Cổng Ngân Hàng MB Bank: http://localhost:3000/admin hoặc /mbbank
+@@ -484,43 +506,218 @@ const server = http.createServer(async (req, res) => {
+ 
+   if (method === 'POST' && pathname === '/api/auth/login') {
+     const body = await parseBody(req);
+-    const { email, password } = body;
+-    if (email && (email.toLowerCase() === 'admin@fruit.vn' || email.toLowerCase() === 'admin')) {
+-      if (password === 'admin123') {
+-        return sendJson(res, 200, { success: true, role: 'ADMIN', name: 'Admin Quản Trị', email });
+-      }
+-      return sendJson(res, 401, { success: false, message: 'Sai mật khẩu Admin!' });
++    const rawEmail = typeof body.email === 'string' ? body.email.trim() : '';
++    const rawPassword = typeof body.password === 'string' ? body.password : '';
++
++    const emailErr = authService.validateEmail(rawEmail, true);
++    if (emailErr) {
++      return sendJson(res, 400, { success: false, message: emailErr }, req);
+     }
+-    const user = db.users.find(u => u.email.toLowerCase() === (email || '').toLowerCase());
+-    if (user && user.password === password) {
+-      return sendJson(res, 200, { success: true, role: 'CUSTOMER', user });
++    if (!rawPassword) {
++      return sendJson(res, 400, { success: false, message: 'Vui lòng nhập mật khẩu' }, req);
++    }
++
++    const lookupEmail =
++      authService.normalizeEmail(rawEmail) === 'admin'
++        ? 'admin@fruit.vn'
++        : authService.normalizeEmail(rawEmail);
++
++    const user = db.users.find((u) => authService.normalizeEmail(u.email) === lookupEmail);
++    const check = authService.verifyPassword(rawPassword, user);
++    if (!user || !check.valid) {
++      return sendJson(
++        res,
++        401,
++        { success: false, message: 'Email hoặc mật khẩu không chính xác!' },
++        req
++      );
++    }
++
++    if (check.needsMigration) {
++      user.passwordHash = authService.hashPassword(rawPassword);
++      delete user.password;
++      saveDb(db);
+     }
+-    return sendJson(res, 401, { success: false, message: 'Sai email hoặc mật khẩu!' });
++
++    const session = sessionStore.issueToken(user);
++    const safeUser = authService.sanitizeUser(user);
++    return sendJson(
++      res,
++      200,
++      {
++        success: true,
++        token: session.token,
++        expiresAt: session.expiresAt,
++        role: safeUser.role,
++        name: safeUser.name,
++        email: safeUser.email,
++        user: safeUser
++      },
++      req
++    );
+   }
+ 
+   if (method === 'POST' && pathname === '/api/auth/register') {
+     const body = await parseBody(req);
+-    const { name, email, phone, password } = body;
+-    if (!email || !password) {
+-      return sendJson(res, 400, { success: false, message: 'Thiếu email hoặc mật khẩu' });
++    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
++    const rawEmail = typeof body.email === 'string' ? body.email.trim() : '';
++    const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
++    const rawPassword = typeof body.password === 'string' ? body.password : '';
++
++    const nameErr = authService.validateName(rawName);
++    if (nameErr) {
++      return sendJson(res, 400, { success: false, message: nameErr }, req);
++    }
++    const emailErr = authService.validateEmail(rawEmail, false);
++    if (emailErr) {
++      return sendJson(res, 400, { success: false, message: emailErr }, req);
++    }
++    const phoneErr = authService.validatePhone(rawPhone);
++    if (phoneErr) {
++      return sendJson(res, 400, { success: false, message: phoneErr }, req);
++    }
++    const passErr = authService.validatePassword(rawPassword, 'Mật khẩu');
++    if (passErr) {
++      return sendJson(res, 400, { success: false, message: passErr }, req);
++    }
++
++    const normalizedEmail = authService.normalizeEmail(rawEmail);
++    const existing = db.users.find((u) => authService.normalizeEmail(u.email) === normalizedEmail);
++    if (existing) {
++      return sendJson(
++        res,
++        409,
++        { success: false, message: 'Email này đã được đăng ký, vui lòng chọn email khác!' },
++        req
++      );
+     }
+-    db.users = db.users.filter(u => u.email.toLowerCase() !== email.toLowerCase());
+-    const newUser = { name: name || 'Khách hàng', email, phone: phone || '0352847621', password, role: 'CUSTOMER' };
++
++    const newUser = {
++      name: rawName,
++      email: normalizedEmail,
++      phone: rawPhone,
++      passwordHash: authService.hashPassword(rawPassword),
++      role: 'CUSTOMER'
++    };
+     db.users.push(newUser);
+     saveDb(db);
+-    return sendJson(res, 201, { success: true, user: newUser });
++
++    const session = sessionStore.issueToken(newUser);
++    const safeUser = authService.sanitizeUser(newUser);
++    return sendJson(
++      res,
++      201,
++      {
++        success: true,
++        token: session.token,
++        expiresAt: session.expiresAt,
++        role: safeUser.role,
++        user: safeUser
++      },
++      req
++    );
++  }
++
++  if (method === 'GET' && pathname === '/api/auth/me') {
++    const auth = sessionStore.verifyAuthHeader(req.headers.authorization, db.users);
++    if (!auth.ok) {
++      return sendJson(res, auth.status, { success: false, message: auth.message }, req);
++    }
++    const safeUser = authService.sanitizeUser(auth.user);
++    return sendJson(
++      res,
++      200,
++      {
++        success: true,
++        role: safeUser.role,
++        expiresAt: auth.expiresAt,
++        user: safeUser
++      },
++      req
++    );
++  }
++
++  if (method === 'POST' && pathname === '/api/auth/logout') {
++    sessionStore.revokeAuthHeader(req.headers.authorization);
++    return sendJson(res, 200, { success: true, message: 'Đã đăng xuất thành công' }, req);
+   }
+ 
+   if (method === 'PUT' && pathname === '/api/auth/password') {
++    const auth = sessionStore.verifyAuthHeader(req.headers.authorization, db.users);
++    if (!auth.ok) {
++      return sendJson(res, auth.status, { success: false, message: auth.message }, req);
++    }
++
+     const body = await parseBody(req);
+-    const { email, newPassword } = body;
+-    db.users.forEach(u => {
+-      if (!email || u.email.toLowerCase() === email.toLowerCase()) {
+-        if (u.role !== 'ADMIN') u.password = newPassword;
+-      }
+-    });
++    const requestedEmail = typeof body.email === 'string' ? body.email.trim() : '';
++    if (requestedEmail && authService.normalizeEmail(requestedEmail) !== auth.email) {
++      return sendJson(
++        res,
++        403,
++        { success: false, message: 'Bạn chỉ được phép đổi mật khẩu của tài khoản đang đăng nhập!' },
++        req
++      );
++    }
++
++    const currentPassword =
++      typeof body.currentPassword === 'string'
++        ? body.currentPassword
++        : typeof body.oldPassword === 'string'
++          ? body.oldPassword
++          : '';
++    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
++
++    if (!currentPassword) {
++      return sendJson(
++        res,
++        400,
++        { success: false, message: 'Vui lòng nhập mật khẩu hiện tại' },
++        req
++      );
++    }
++
++    const newPassErr = authService.validatePassword(newPassword, 'Mật khẩu mới');
++    if (newPassErr) {
++      return sendJson(res, 400, { success: false, message: newPassErr }, req);
++    }
++
++    const verifyOld = authService.verifyPassword(currentPassword, auth.user);
++    if (!verifyOld.valid) {
++      return sendJson(
++        res,
++        401,
++        { success: false, message: 'Mật khẩu hiện tại không chính xác!' },
++        req
++      );
++    }
++
++    if (currentPassword === newPassword) {
++      return sendJson(
++        res,
++        400,
++        { success: false, message: 'Mật khẩu mới phải khác mật khẩu hiện tại!' },
++        req
++      );
++    }
++
++    auth.user.passwordHash = authService.hashPassword(newPassword);
++    delete auth.user.password;
+     saveDb(db);
+-    return sendJson(res, 200, { success: true, message: 'Đã cập nhật mật khẩu' });
++
++    // Vô hiệu hóa các phiên đăng nhập cũ và cấp token mới cho phiên hiện tại
++    sessionStore.revokeAllForEmail(auth.email, null);
++    const refreshedSession = sessionStore.issueToken(auth.user);
++    return sendJson(
++      res,
++      200,
++      {
++        success: true,
++        message: 'Đã cập nhật mật khẩu thành công!',
++        token: refreshedSession.token,
++        expiresAt: refreshedSession.expiresAt
++      },
++      req
++    );
+   }
+ 
+   if (method === 'GET' && pathname === '/api/fruits') {
+@@ -622,11 +819,15 @@ const server = http.createServer(async (req, res) => {
+   return sendJson(res, 404, { success: false, message: 'Endpoint không tồn tại: ' + pathname });
+ });
+ 
+-loadDb();
+-server.listen(PORT, '0.0.0.0', () => {
+-  console.log('====================================================');
+-  console.log(`  FRESHCUT REST API + WEB ADMIN RUNNING ON PORT ${PORT}`);
+-  console.log(`  Web Admin & MB Bank QR: http://localhost:${PORT}/admin`);
+-  console.log(`  Android Emulator URL:   http://10.0.2.2:${PORT}/api`);
+-  console.log('====================================================');
+-});
++if (require.main === module) {
++  loadDb();
++  server.listen(PORT, '0.0.0.0', () => {
++    console.log('====================================================');
++    console.log(`  FRESHCUT REST API + WEB ADMIN RUNNING ON PORT ${PORT}`);
++    console.log(`  Web Admin & MB Bank QR: http://localhost:${PORT}/admin`);
++    console.log(`  Android Emulator URL:   http://10.0.2.2:${PORT}/api`);
++    console.log('====================================================');
++  });
++}
++
++module.exports = { server, loadDb, saveDb };
+-- 
+2.34.1
+
+
+From 71a19c37360c2562b49c5273e04c5edbf5d161ca Mon Sep 17 00:00:00 2001
+From: Nguyen <reddragon28012005@gmail.com>
+Date: Thu, 3 Dec 2026 00:26:13 +0000
+Subject: [PATCH 2/3] feat(android-auth): add validator, password hashing,
+ session manager and bearer ApiClient
+
+---
+ .../com/example/foodappproject/ApiClient.java | 300 ++++++++++++------
+ .../foodappproject/AuthSessionManager.java    | 167 ++++++++++
+ .../example/foodappproject/AuthValidator.java | 100 ++++++
+ .../foodappproject/PasswordSecurity.java      |  85 +++++
+ 4 files changed, 557 insertions(+), 95 deletions(-)
+ create mode 100644 lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthSessionManager.java
+ create mode 100644 lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthValidator.java
+ create mode 100644 lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/PasswordSecurity.java
+
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/ApiClient.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/ApiClient.java
+index 970c4af..e823727 100644
+--- a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/ApiClient.java
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/ApiClient.java
+@@ -1,95 +1,205 @@
+-package com.example.foodappproject;
+-
+-import android.util.Log;
+-
+-import org.json.JSONObject;
+-
+-import java.io.BufferedReader;
+-import java.io.InputStream;
+-import java.io.InputStreamReader;
+-import java.io.OutputStream;
+-import java.net.HttpURLConnection;
+-import java.net.URL;
+-import java.net.URLEncoder;
+-import java.nio.charset.StandardCharsets;
+-import java.util.concurrent.ExecutorService;
+-import java.util.concurrent.Executors;
+-import java.util.concurrent.Future;
+-import java.util.concurrent.TimeUnit;
+-
+-/**
+- * REST API Client kết nối từ máy ảo Android tới Backend Server (http://10.0.2.2:3000/api).
+- * Hỗ trợ đầy đủ các phương thức chuẩn RESTful: GET, POST, PUT, DELETE
+- * và tự động fallback về bộ nhớ máy nếu Server chưa bật.
+- */
+-public class ApiClient {
+-
+-    private static final String TAG = "FreshCutAPI";
+-    // 10.0.2.2 là địa chỉ IP đặc biệt của máy ảo Android trỏ về localhost (127.0.0.1) của máy tính
+-    public static final String BASE_URL = "http://10.0.2.2:3000/api";
+-
+-    private static final ExecutorService executor = Executors.newCachedThreadPool();
+-
+-    public static JSONObject requestSync(String method, String endpoint, JSONObject body) {
+-        Future<JSONObject> future = executor.submit(() -> executeHttp(method, endpoint, body));
+-        try {
+-            return future.get(1500, TimeUnit.MILLISECONDS);
+-        } catch (Exception e) {
+-            return null;
+-        }
+-    }
+-
+-    public static void requestAsync(String method, String endpoint, JSONObject body) {
+-        executor.execute(() -> executeHttp(method, endpoint, body));
+-    }
+-
+-    private static JSONObject executeHttp(String method, String endpoint, JSONObject body) {
+-        HttpURLConnection conn = null;
+-        try {
+-            URL url = new URL(BASE_URL + endpoint);
+-            conn = (HttpURLConnection) url.openConnection();
+-            conn.setRequestMethod(method);
+-            conn.setConnectTimeout(1200);
+-            conn.setReadTimeout(1200);
+-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+-            conn.setRequestProperty("Accept", "application/json");
+-
+-            if (body != null && ("POST".equals(method) || "PUT".equals(method))) {
+-                conn.setDoOutput(true);
+-                byte[] input = body.toString().getBytes(StandardCharsets.UTF_8);
+-                try (OutputStream os = conn.getOutputStream()) {
+-                    os.write(input, 0, input.length);
+-                }
+-            }
+-
+-            int code = conn.getResponseCode();
+-            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+-            if (is == null) return null;
+-
+-            StringBuilder sb = new StringBuilder();
+-            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+-                String line;
+-                while ((line = br.readLine()) != null) {
+-                    sb.append(line);
+-                }
+-            }
+-            Log.d(TAG, method + " " + endpoint + " -> HTTP " + code);
+-            return new JSONObject(sb.toString());
+-        } catch (Exception e) {
+-            Log.d(TAG, "Offline fallback (" + method + " " + endpoint + "): " + e.getMessage());
+-            return null;
+-        } finally {
+-            if (conn != null) {
+-                conn.disconnect();
+-            }
+-        }
+-    }
+-
+-    public static String encodePath(String segment) {
+-        try {
+-            return URLEncoder.encode(segment, "UTF-8");
+-        } catch (Exception e) {
+-            return segment;
+-        }
+-    }
+-}
++package com.example.foodappproject;
++
++import android.util.Log;
++
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++
++/**
++ * REST API Client kết nối từ máy ảo Android tới Backend Server (http://10.0.2.2:3000/api).
++ * Giữ nguyên đầy đủ các phương thức cũ (requestSync, requestAsync, encodePath)
++ * và bổ sung requestDetailed hỗ trợ Bearer Token & phân biệt lỗi mạng với lỗi HTTP.
++ */
++public class ApiClient {
++
++    private static final String TAG = "FreshCutAPI";
++    // 10.0.2.2 là địa chỉ IP đặc biệt của máy ảo Android trỏ về localhost (127.0.0.1) của máy tính
++    public static final String BASE_URL = "http://10.0.2.2:3000/api";
++
++    private static final ExecutorService executor = Executors.newCachedThreadPool();
++    private static volatile String activeAuthToken = null;
++
++    public static class ApiResponse {
++        public final int statusCode;
++        public final boolean networkError;
++        public final JSONObject body;
++        public final String errorMessage;
++
++        public ApiResponse(int statusCode, boolean networkError, JSONObject body, String errorMessage) {
++            this.statusCode = statusCode;
++            this.networkError = networkError;
++            this.body = body;
++            this.errorMessage = errorMessage;
++        }
++
++        public boolean isSuccess() {
++            return !networkError
++                    && statusCode >= 200
++                    && statusCode < 300
++                    && body != null
++                    && body.optBoolean("success", false);
++        }
++
++        public String getServerMessage(String fallback) {
++            if (body != null) {
++                String msg = body.optString("message", "").trim();
++                if (!msg.isEmpty()) return msg;
++            }
++            if (errorMessage != null && !errorMessage.trim().isEmpty()) {
++                return errorMessage;
++            }
++            return fallback;
++        }
++    }
++
++    public static void setAuthToken(String token) {
++        activeAuthToken = (token == null || token.trim().isEmpty()) ? null : token.trim();
++    }
++
++    public static void executeBackground(Runnable task) {
++        executor.execute(task);
++    }
++
++    public static JSONObject requestSync(String method, String endpoint, JSONObject body) {
++        Future<JSONObject> future = executor.submit(() -> executeHttp(method, endpoint, body));
++        try {
++            return future.get(1500, TimeUnit.MILLISECONDS);
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    public static void requestAsync(String method, String endpoint, JSONObject body) {
++        executor.execute(() -> executeHttp(method, endpoint, body));
++    }
++
++    /**
++     * Gọi REST API đồng bộ (nên gọi từ background thread), hỗ trợ Bearer Token
++     * và trả về kết quả chi tiết kèm HTTP status code và trạng thái lỗi mạng.
++     */
++    public static ApiResponse requestDetailed(String method, String endpoint, JSONObject body, String bearerToken) {
++        HttpURLConnection conn = null;
++        try {
++            URL url = new URL(BASE_URL + endpoint);
++            conn = (HttpURLConnection) url.openConnection();
++            conn.setRequestMethod(method);
++            conn.setConnectTimeout(4000);
++            conn.setReadTimeout(5000);
++            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
++            conn.setRequestProperty("Accept", "application/json");
++
++            String tokenToUse = (bearerToken != null && !bearerToken.trim().isEmpty())
++                    ? bearerToken.trim()
++                    : activeAuthToken;
++            if (tokenToUse != null && !tokenToUse.isEmpty()) {
++                conn.setRequestProperty("Authorization", "Bearer " + tokenToUse);
++            }
++
++            if (body != null && ("POST".equals(method) || "PUT".equals(method))) {
++                conn.setDoOutput(true);
++                byte[] input = body.toString().getBytes(StandardCharsets.UTF_8);
++                try (OutputStream os = conn.getOutputStream()) {
++                    os.write(input, 0, input.length);
++                }
++            }
++
++            int code = conn.getResponseCode();
++            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
++            String raw = readStream(is);
++            JSONObject parsed = null;
++            if (!raw.isEmpty()) {
++                try {
++                    parsed = new JSONObject(raw);
++                } catch (Exception ignored) {
++                }
++            }
++            Log.d(TAG, method + " " + endpoint + " -> HTTP " + code);
++            String errMsg = parsed != null ? parsed.optString("message", "") : "";
++            return new ApiResponse(code, false, parsed, errMsg);
++        } catch (Exception e) {
++            Log.d(TAG, "Network error (" + method + " " + endpoint + "): " + e.getMessage());
++            return new ApiResponse(
++                    0,
++                    true,
++                    null,
++                    "Không thể kết nối máy chủ. Vui lòng kiểm tra backend (http://10.0.2.2:3000) và thử lại."
++            );
++        } finally {
++            if (conn != null) {
++                conn.disconnect();
++            }
++        }
++    }
++
++    private static JSONObject executeHttp(String method, String endpoint, JSONObject body) {
++        HttpURLConnection conn = null;
++        try {
++            URL url = new URL(BASE_URL + endpoint);
++            conn = (HttpURLConnection) url.openConnection();
++            conn.setRequestMethod(method);
++            conn.setConnectTimeout(1200);
++            conn.setReadTimeout(1200);
++            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
++            conn.setRequestProperty("Accept", "application/json");
++            if (activeAuthToken != null && !activeAuthToken.isEmpty()) {
++                conn.setRequestProperty("Authorization", "Bearer " + activeAuthToken);
++            }
++
++            if (body != null && ("POST".equals(method) || "PUT".equals(method))) {
++                conn.setDoOutput(true);
++                byte[] input = body.toString().getBytes(StandardCharsets.UTF_8);
++                try (OutputStream os = conn.getOutputStream()) {
++                    os.write(input, 0, input.length);
++                }
++            }
++
++            int code = conn.getResponseCode();
++            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
++            if (is == null) return null;
++
++            String raw = readStream(is);
++            Log.d(TAG, method + " " + endpoint + " -> HTTP " + code);
++            return new JSONObject(raw);
++        } catch (Exception e) {
++            Log.d(TAG, "Offline fallback (" + method + " " + endpoint + "): " + e.getMessage());
++            return null;
++        } finally {
++            if (conn != null) {
++                conn.disconnect();
++            }
++        }
++    }
++
++    private static String readStream(InputStream is) {
++        if (is == null) return "";
++        StringBuilder sb = new StringBuilder();
++        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
++            String line;
++            while ((line = br.readLine()) != null) {
++                sb.append(line);
++            }
++        } catch (Exception ignored) {
++        }
++        return sb.toString();
++    }
++
++    public static String encodePath(String segment) {
++        try {
++            return URLEncoder.encode(segment, "UTF-8");
++        } catch (Exception e) {
++            return segment;
++        }
++    }
++}
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthSessionManager.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthSessionManager.java
+new file mode 100644
+index 0000000..43d4e5c
+--- /dev/null
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthSessionManager.java
+@@ -0,0 +1,167 @@
++package com.example.foodappproject;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++/**
++ * Quản lý phiên đăng nhập an toàn cho ứng dụng FreshCut.
++ * - Lưu token phiên, email đang đăng nhập và vai trò (ADMIN / CUSTOMER / NONE).
++ * - Chỉ ghi nhớ email (khi người dùng chọn), tuyệt đối KHÔNG lưu mật khẩu plaintext.
++ */
++public final class AuthSessionManager {
++
++    private static final String PREFS_SESSION = "FreshCutAuthSession_v1";
++    private static final String LEGACY_PREFS_FOOD = "FreshFruitShopPrefs_v3";
++
++    private static final String KEY_TOKEN = "auth_token";
++    private static final String KEY_EXPIRES_AT = "auth_expires_at";
++    private static final String KEY_ACTIVE_EMAIL = "active_email";
++    private static final String KEY_ROLE = "active_role";
++    private static final String KEY_LOGGED_IN = "is_logged_in";
++    private static final String KEY_REMEMBER_ENABLED = "remember_email_enabled";
++    private static final String KEY_REMEMBERED_EMAIL = "remembered_email";
++
++    public static final String ROLE_ADMIN = "ADMIN";
++    public static final String ROLE_CUSTOMER = "CUSTOMER";
++    public static final String ROLE_NONE = "NONE";
++
++    private AuthSessionManager() {}
++
++    private static SharedPreferences prefs(Context context) {
++        return context.getSharedPreferences(PREFS_SESSION, Context.MODE_PRIVATE);
++    }
++
++    /**
++     * Xóa sạch các khóa lưu mật khẩu plaintext cũ (nếu còn sót từ phiên bản trước).
++     */
++    public static void purgeLegacyPlaintextPasswords(Context context) {
++        context.getSharedPreferences(LEGACY_PREFS_FOOD, Context.MODE_PRIVATE)
++                .edit()
++                .remove("user_password")
++                .remove("last_login_pass")
++                .apply();
++    }
++
++    public static void saveSession(
++            Context context,
++            String token,
++            String email,
++            String role,
++            long expiresAt,
++            boolean rememberEmail
++    ) {
++        String normalizedEmail = AuthValidator.normalizeEmail(email);
++        String safeRole = ROLE_ADMIN.equalsIgnoreCase(role)
++                ? ROLE_ADMIN
++                : (ROLE_CUSTOMER.equalsIgnoreCase(role) ? ROLE_CUSTOMER : ROLE_NONE);
++
++        SharedPreferences.Editor editor = prefs(context).edit()
++                .putString(KEY_TOKEN, token == null ? "" : token)
++                .putLong(KEY_EXPIRES_AT, expiresAt)
++                .putString(KEY_ACTIVE_EMAIL, normalizedEmail)
++                .putString(KEY_ROLE, safeRole)
++                .putBoolean(KEY_LOGGED_IN, !ROLE_NONE.equals(safeRole) && !normalizedEmail.isEmpty())
++                .putBoolean(KEY_REMEMBER_ENABLED, rememberEmail);
++
++        if (rememberEmail && !normalizedEmail.isEmpty()) {
++            editor.putString(KEY_REMEMBERED_EMAIL, normalizedEmail);
++        } else {
++            editor.remove(KEY_REMEMBERED_EMAIL);
++        }
++        editor.apply();
++
++        ApiClient.setAuthToken(token);
++        purgeLegacyPlaintextPasswords(context);
++    }
++
++    public static void updateToken(Context context, String newToken, long expiresAt) {
++        prefs(context).edit()
++                .putString(KEY_TOKEN, newToken == null ? "" : newToken)
++                .putLong(KEY_EXPIRES_AT, expiresAt)
++                .apply();
++        ApiClient.setAuthToken(newToken);
++    }
++
++    public static void clearSession(Context context) {
++        SharedPreferences p = prefs(context);
++        boolean keepEmail = p.getBoolean(KEY_REMEMBER_ENABLED, true);
++        String remembered = keepEmail ? p.getString(KEY_REMEMBERED_EMAIL, "") : "";
++
++        SharedPreferences.Editor editor = p.edit()
++                .remove(KEY_TOKEN)
++                .remove(KEY_EXPIRES_AT)
++                .remove(KEY_ACTIVE_EMAIL)
++                .putString(KEY_ROLE, ROLE_NONE)
++                .putBoolean(KEY_LOGGED_IN, false);
++
++        if (keepEmail && !remembered.isEmpty()) {
++            editor.putString(KEY_REMEMBERED_EMAIL, remembered);
++        } else {
++            editor.remove(KEY_REMEMBERED_EMAIL);
++        }
++        editor.apply();
++
++        ApiClient.setAuthToken(null);
++        purgeLegacyPlaintextPasswords(context);
++    }
++
++    public static String getToken(Context context) {
++        String token = prefs(context).getString(KEY_TOKEN, "");
++        if (!token.isEmpty()) {
++            ApiClient.setAuthToken(token);
++        }
++        return token;
++    }
++
++    public static String getActiveEmail(Context context) {
++        return prefs(context).getString(KEY_ACTIVE_EMAIL, "");
++    }
++
++    public static long getExpiresAt(Context context) {
++        return prefs(context).getLong(KEY_EXPIRES_AT, 0L);
++    }
++
++    public static String getRole(Context context) {
++        if (!isLoggedIn(context)) {
++            return ROLE_NONE;
++        }
++        return prefs(context).getString(KEY_ROLE, ROLE_NONE);
++    }
++
++    public static boolean isLoggedIn(Context context) {
++        SharedPreferences p = prefs(context);
++        if (!p.getBoolean(KEY_LOGGED_IN, false)) {
++            return false;
++        }
++        String role = p.getString(KEY_ROLE, ROLE_NONE);
++        String email = p.getString(KEY_ACTIVE_EMAIL, "");
++        long expiresAt = p.getLong(KEY_EXPIRES_AT, 0L);
++        if (ROLE_NONE.equals(role) || email.isEmpty()) {
++            return false;
++        }
++        if (expiresAt > 0L && System.currentTimeMillis() > expiresAt) {
++            clearSession(context);
++            return false;
++        }
++        return true;
++    }
++
++    public static boolean hasServerToken(Context context) {
++        return isLoggedIn(context) && !getToken(context).isEmpty();
++    }
++
++    public static boolean isAdmin(Context context) {
++        return isLoggedIn(context) && ROLE_ADMIN.equals(getRole(context));
++    }
++
++    public static boolean isRememberEmailEnabled(Context context) {
++        return prefs(context).getBoolean(KEY_REMEMBER_ENABLED, true);
++    }
++
++    public static String getRememberedEmail(Context context) {
++        if (!isRememberEmailEnabled(context)) {
++            return "";
++        }
++        return prefs(context).getString(KEY_REMEMBERED_EMAIL, "");
++    }
++}
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthValidator.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthValidator.java
+new file mode 100644
+index 0000000..7f3faa6
+--- /dev/null
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/AuthValidator.java
+@@ -0,0 +1,100 @@
++package com.example.foodappproject;
++
++import java.util.Locale;
++import java.util.regex.Pattern;
++
++/**
++ * Bộ kiểm tra hợp lệ dữ liệu đầu vào cho phân hệ Đăng nhập, Đăng ký và Đổi mật khẩu.
++ * Tách riêng khỏi Android Framework để dễ bảo trì và chạy JUnit test trực tiếp.
++ */
++public final class AuthValidator {
++
++    public static final int MIN_PASSWORD_LENGTH = 6;
++    public static final int MAX_PASSWORD_LENGTH = 64;
++
++    private static final Pattern EMAIL_PATTERN =
++            Pattern.compile("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
++
++    private static final Pattern PHONE_PATTERN =
++            Pattern.compile("^\\+?[0-9]{9,15}$");
++
++    private AuthValidator() {}
++
++    public static String normalizeEmail(String email) {
++        if (email == null) return "";
++        return email.trim().toLowerCase(Locale.ROOT);
++    }
++
++    public static String validateFullName(String name) {
++        String trimmed = name == null ? "" : name.trim();
++        if (trimmed.isEmpty()) {
++            return "Vui lòng nhập họ và tên";
++        }
++        if (trimmed.length() < 2) {
++            return "Họ và tên phải có ít nhất 2 ký tự";
++        }
++        if (trimmed.length() > 80) {
++            return "Họ và tên quá dài (tối đa 80 ký tự)";
++        }
++        return null;
++    }
++
++    public static String validateEmail(String email, boolean allowAdminAlias) {
++        String normalized = normalizeEmail(email);
++        if (normalized.isEmpty()) {
++            return "Vui lòng nhập email tài khoản";
++        }
++        if (allowAdminAlias && "admin".equals(normalized)) {
++            return null;
++        }
++        if (!EMAIL_PATTERN.matcher(normalized).matches()) {
++            return "Email không đúng định dạng";
++        }
++        return null;
++    }
++
++    public static String validatePhone(String phone) {
++        String trimmed = phone == null ? "" : phone.trim();
++        if (trimmed.isEmpty()) {
++            return null; // Cho phép bỏ trống nếu không bắt buộc
++        }
++        String digits = trimmed.replaceAll("[ .()\\-]", "");
++        if (!PHONE_PATTERN.matcher(digits).matches()) {
++            return "Số điện thoại không hợp lệ (9-15 chữ số)";
++        }
++        return null;
++    }
++
++    public static String validateLoginPassword(String password) {
++        if (password == null || password.isEmpty()) {
++            return "Vui lòng nhập mật khẩu";
++        }
++        return null;
++    }
++
++    public static String validateNewPassword(String password) {
++        if (password == null || password.trim().isEmpty()) {
++            return "Vui lòng nhập mật khẩu";
++        }
++        if (password.length() < MIN_PASSWORD_LENGTH) {
++            return "Mật khẩu phải có ít nhất " + MIN_PASSWORD_LENGTH + " ký tự";
++        }
++        if (password.length() > MAX_PASSWORD_LENGTH) {
++            return "Mật khẩu tối đa " + MAX_PASSWORD_LENGTH + " ký tự";
++        }
++        if (!password.equals(password.trim())) {
++            return "Mật khẩu không được chứa khoảng trắng ở đầu hoặc cuối";
++        }
++        return null;
++    }
++
++    public static String validateConfirmPassword(String password, String confirmPassword) {
++        if (confirmPassword == null || confirmPassword.isEmpty()) {
++            return "Vui lòng nhập lại mật khẩu để xác nhận";
++        }
++        if (!confirmPassword.equals(password)) {
++            return "Mật khẩu xác nhận không khớp";
++        }
++        return null;
++    }
++}
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/PasswordSecurity.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/PasswordSecurity.java
+new file mode 100644
+index 0000000..4d958cb
+--- /dev/null
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/PasswordSecurity.java
+@@ -0,0 +1,85 @@
++package com.example.foodappproject;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.SecureRandom;
++import java.util.Locale;
++
++/**
++ * Hỗ trợ băm mật khẩu một chiều (SHA-256 + salt ngẫu nhiên + kéo giãn vòng lặp)
++ * để tuyệt đối không lưu mật khẩu dạng plaintext trong bộ nhớ cục bộ Android.
++ */
++public final class PasswordSecurity {
++
++    private static final String PREFIX = "sha256v1";
++    private static final int ITERATIONS = 10000;
++    private static final SecureRandom RANDOM = new SecureRandom();
++
++    private PasswordSecurity() {}
++
++    public static String hashPassword(String plainPassword) {
++        if (plainPassword == null) {
++            throw new IllegalArgumentException("Password must not be null");
++        }
++        byte[] salt = new byte[16];
++        RANDOM.nextBytes(salt);
++        String saltHex = toHex(salt);
++        byte[] digest = stretch(saltHex, plainPassword);
++        return PREFIX + "$" + saltHex + "$" + toHex(digest);
++    }
++
++    public static boolean verifyPassword(String plainPassword, String storedHash) {
++        if (plainPassword == null || plainPassword.isEmpty() || storedHash == null) {
++            return false;
++        }
++        String[] parts = storedHash.split("\\$");
++        if (parts.length != 3 || !PREFIX.equals(parts[0])) {
++            return false;
++        }
++        byte[] expected = fromHex(parts[2]);
++        if (expected == null) {
++            return false;
++        }
++        byte[] actual = stretch(parts[1], plainPassword);
++        return MessageDigest.isEqual(expected, actual);
++    }
++
++    private static byte[] stretch(String saltHex, String plainPassword) {
++        try {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            byte[] input = (saltHex + ":" + plainPassword).getBytes(StandardCharsets.UTF_8);
++            byte[] hash = md.digest(input);
++            for (int i = 1; i < ITERATIONS; i++) {
++                md.reset();
++                md.update(hash);
++                md.update(saltHex.getBytes(StandardCharsets.UTF_8));
++                hash = md.digest();
++            }
++            return hash;
++        } catch (Exception e) {
++            throw new IllegalStateException("SHA-256 unavailable", e);
++        }
++    }
++
++    private static String toHex(byte[] bytes) {
++        StringBuilder sb = new StringBuilder(bytes.length * 2);
++        for (byte b : bytes) {
++            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
++        }
++        return sb.toString();
++    }
++
++    private static byte[] fromHex(String hex) {
++        if (hex == null || (hex.length() % 2) != 0) return null;
++        int len = hex.length() / 2;
++        byte[] out = new byte[len];
++        try {
++            for (int i = 0; i < len; i++) {
++                out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
++            }
++            return out;
++        } catch (NumberFormatException e) {
++            return null;
++        }
++    }
++}
+-- 
+2.34.1
+
+
+From fbb80fef5c11e0500f38d0fb894ca279e3d9ae81 Mon Sep 17 00:00:00 2001
+From: Nguyen <reddragon28012005@gmail.com>
+Date: Thu, 3 Dec 2026 00:26:13 +0000
+Subject: [PATCH 3/3] feat(android-auth): complete login, register, role
+ session and change-password flows
+
+---
+ .../foodappproject/FoodDataManager.java       | 438 ++++++++++---
+ .../change_password_activity.java             | 295 +++++++--
+ .../foodappproject/login_activity.java        | 594 +++++++++++++-----
+ .../res/layout/activity_change_password.xml   | 455 ++++++++------
+ .../src/main/res/layout/activity_login.xml    | 300 +++++----
+ .../foodappproject/AuthSecurityUnitTest.java  |  63 ++
+ 6 files changed, 1540 insertions(+), 605 deletions(-)
+ create mode 100644 lltmobile-app-trai-cay-ai/app/src/test/java/com/example/foodappproject/AuthSecurityUnitTest.java
+
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/FoodDataManager.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/FoodDataManager.java
+index ada14c9..03bebaf 100644
+--- a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/FoodDataManager.java
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/FoodDataManager.java
+@@ -22,10 +22,8 @@ public class FoodDataManager {
+     private static final String KEY_ALL_FOODS = "all_fruits_catalog_json";
+     private static final String KEY_CART = "cart_fruits_json";
+     private static final String KEY_ORDERS = "orders_fruits_json";
+-    private static final String KEY_PASSWORD = "user_password";
+     private static final String KEY_USERS_LIST = "registered_users_json";
+     private static final String KEY_LAST_EMAIL = "last_login_email";
+-    private static final String KEY_LAST_PASS = "last_login_pass";
+ 
+     private static final String KEY_STORE_NAME = "store_name";
+     private static final String KEY_STORE_ADDRESS = "store_address";
+@@ -34,16 +32,39 @@ public class FoodDataManager {
+     private static final String KEY_STORE_OPEN = "store_is_open";
+     private static final String KEY_CURRENT_ROLE = "current_user_role";
+ 
++    public interface AuthCallback {
++        void onSuccess(String role, String message);
++        void onError(String message, boolean isNetworkError);
++    }
++
+     public static void setCurrentRole(Context context, String role) {
++        String safeRole = role == null ? AuthSessionManager.ROLE_NONE : role.trim().toUpperCase(Locale.ROOT);
+         context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
+                 .edit()
+-                .putString(KEY_CURRENT_ROLE, role)
++                .putString(KEY_CURRENT_ROLE, safeRole)
+                 .apply();
++        if (AuthSessionManager.ROLE_NONE.equals(safeRole)) {
++            logoutSession(context);
++        }
+     }
+ 
+     public static String getCurrentRole(Context context) {
+-        return context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
+-                .getString(KEY_CURRENT_ROLE, "NONE");
++        if (AuthSessionManager.isLoggedIn(context)) {
++            return AuthSessionManager.getRole(context);
++        }
++        return AuthSessionManager.ROLE_NONE;
++    }
++
++    public static void logoutSession(Context context) {
++        String token = AuthSessionManager.getToken(context);
++        AuthSessionManager.clearSession(context);
++        context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
++                .edit()
++                .putString(KEY_CURRENT_ROLE, AuthSessionManager.ROLE_NONE)
++                .apply();
++        if (token != null && !token.isEmpty()) {
++            ApiClient.executeBackground(() -> ApiClient.requestDetailed("POST", "/auth/logout", new JSONObject(), token));
++        }
+     }
+ 
+     public static class FoodItem {
+@@ -536,21 +557,27 @@ public class FoodDataManager {
+         }
+     }
+ 
++    /**
++     * Giữ chữ ký hàm cũ để không phá tương thích, nhưng tuyệt đối không lưu hoặc trả mật khẩu plaintext.
++     */
+     public static String getPassword(Context context) {
+-        SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+-        return prefs.getString(KEY_PASSWORD, "123456");
++        AuthSessionManager.purgeLegacyPlaintextPasswords(context);
++        return "";
+     }
+ 
+     public static SharedPreferences currentProfile(Context context) {
+-        return profileFor(context, getLastLoginEmail(context));
++        String activeEmail = AuthSessionManager.getActiveEmail(context);
++        String targetEmail = !activeEmail.isEmpty() ? activeEmail : getLastLoginEmail(context);
++        return profileFor(context, targetEmail);
+     }
+ 
+     private static SharedPreferences profileFor(Context context, String loginEmail) {
+-        String account = loginEmail.trim().toLowerCase(Locale.ROOT);
++        String account = AuthValidator.normalizeEmail(loginEmail);
+         SharedPreferences profile = context.getSharedPreferences(
+                 profile_activity.PREFS_NAME + ":" + account, Context.MODE_PRIVATE);
+         SharedPreferences legacy = context.getSharedPreferences(profile_activity.PREFS_NAME, Context.MODE_PRIVATE);
+         if (!profile.contains(profile_activity.KEY_EMAIL)
++                && loginEmail != null
+                 && loginEmail.equalsIgnoreCase(legacy.getString(profile_activity.KEY_EMAIL, ""))) {
+             profile.edit()
+                     .putString(profile_activity.KEY_NAME, legacy.getString(profile_activity.KEY_NAME, "Khách hàng"))
+@@ -576,63 +603,315 @@ public class FoodDataManager {
+         return profile;
+     }
+ 
+-    public static void setPassword(Context context, String newPassword) {
+-        SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+-        prefs.edit()
+-                .putString(KEY_PASSWORD, newPassword)
+-                .putString(KEY_LAST_PASS, newPassword)
+-                .apply();
++    private static void syncUserProfile(Context context, String email, String name, String phone, String address) {
++        if (email == null || email.trim().isEmpty()) return;
++        SharedPreferences profile = profileFor(context, email);
++        SharedPreferences.Editor editor = profile.edit();
++        if (!profile.contains(profile_activity.KEY_EMAIL)) {
++            editor.putString(profile_activity.KEY_EMAIL, AuthValidator.normalizeEmail(email));
++        }
++        if (!profile.contains(profile_activity.KEY_NAME) && name != null && !name.trim().isEmpty()) {
++            editor.putString(profile_activity.KEY_NAME, name.trim());
++        }
++        if (!profile.contains(profile_activity.KEY_PHONE) && phone != null && !phone.trim().isEmpty()) {
++            editor.putString(profile_activity.KEY_PHONE, phone.trim());
++        }
++        if (!profile.contains(profile_activity.KEY_ADDRESS) && address != null && !address.trim().isEmpty()) {
++            editor.putString(profile_activity.KEY_ADDRESS, address.trim());
++        }
++        editor.apply();
++    }
+ 
+-        String currentEmail = getLastLoginEmail(context);
+-        updateUserPasswordByEmail(context, currentEmail, newPassword);
++    /**
++     * Đăng nhập xác thực trực tiếp với REST API (/api/auth/login).
++     * Chỉ cấp quyền ADMIN/CUSTOMER khi backend xác nhận thành công và cấp session token.
++     */
++    public static void loginWithServer(
++            Context context,
++            String email,
++            String password,
++            boolean rememberEmail,
++            AuthCallback callback
++    ) {
++        Context appCtx = context.getApplicationContext();
++        ApiClient.executeBackground(() -> {
++            try {
++                JSONObject body = new JSONObject();
++                body.put("email", email == null ? "" : email.trim());
++                body.put("password", password == null ? "" : password);
++
++                ApiClient.ApiResponse res = ApiClient.requestDetailed("POST", "/auth/login", body, null);
++                if (res.networkError) {
++                    callback.onError(res.getServerMessage("Không thể kết nối máy chủ."), true);
++                    return;
++                }
++                if (!res.isSuccess() || res.body == null) {
++                    callback.onError(res.getServerMessage("Email hoặc mật khẩu không chính xác!"), false);
++                    return;
++                }
+ 
+-        try {
+-            JSONObject body = new JSONObject();
+-            body.put("email", currentEmail);
+-            body.put("newPassword", newPassword);
+-            ApiClient.requestAsync("PUT", "/auth/password", body);
+-        } catch (Exception ignored) {
++                String token = res.body.optString("token", "");
++                String role = res.body.optString("role", AuthSessionManager.ROLE_CUSTOMER);
++                long expiresAt = res.body.optLong("expiresAt", 0L);
++                JSONObject userObj = res.body.optJSONObject("user");
++                String serverEmail = userObj != null
++                        ? userObj.optString("email", res.body.optString("email", email))
++                        : res.body.optString("email", email);
++                String serverName = userObj != null
++                        ? userObj.optString("name", res.body.optString("name", "Khách hàng"))
++                        : res.body.optString("name", "Khách hàng");
++                String serverPhone = userObj != null ? userObj.optString("phone", "") : "";
++                String serverAddress = userObj != null ? userObj.optString("address", "") : "";
++
++                if (token.isEmpty()) {
++                    callback.onError("Phản hồi xác thực từ máy chủ không hợp lệ.", false);
++                    return;
++                }
++
++                AuthSessionManager.saveSession(appCtx, token, serverEmail, role, expiresAt, rememberEmail);
++                appCtx.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
++                        .edit()
++                        .putString(KEY_CURRENT_ROLE, role)
++                        .putString(KEY_LAST_EMAIL, AuthValidator.normalizeEmail(serverEmail))
++                        .apply();
++                syncUserProfile(appCtx, serverEmail, serverName, serverPhone, serverAddress);
++
++                String okMsg = AuthSessionManager.ROLE_ADMIN.equalsIgnoreCase(role)
++                        ? "Đăng nhập quyền Quản trị viên (Admin) thành công!"
++                        : "Đăng nhập tài khoản mua hàng thành công!";
++                callback.onSuccess(role, okMsg);
++            } catch (Exception e) {
++                callback.onError("Đã xảy ra lỗi khi đăng nhập. Vui lòng thử lại.", false);
++            }
++        });
++    }
++
++    /**
++     * Kiểm tra lại phiên đăng nhập hiện có với máy chủ (/api/auth/me) khi mở lại ứng dụng.
++     */
++    public static void verifySessionWithServer(Context context, AuthCallback callback) {
++        Context appCtx = context.getApplicationContext();
++        String token = AuthSessionManager.getToken(appCtx);
++        if (token.isEmpty() || !AuthSessionManager.isLoggedIn(appCtx)) {
++            callback.onError("Chưa đăng nhập", false);
++            return;
+         }
++        ApiClient.executeBackground(() -> {
++            ApiClient.ApiResponse res = ApiClient.requestDetailed("GET", "/auth/me", null, token);
++            if (res.networkError) {
++                callback.onError("Không thể kết nối máy chủ để xác minh phiên đăng nhập.", true);
++                return;
++            }
++            if (!res.isSuccess() || res.body == null) {
++                AuthSessionManager.clearSession(appCtx);
++                appCtx.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
++                        .edit()
++                        .putString(KEY_CURRENT_ROLE, AuthSessionManager.ROLE_NONE)
++                        .apply();
++                callback.onError(res.getServerMessage("Phiên đăng nhập đã hết hạn."), false);
++                return;
++            }
++            String serverRole = res.body.optString("role", AuthSessionManager.ROLE_CUSTOMER);
++            long serverExpiresAt = res.body.optLong("expiresAt", AuthSessionManager.getExpiresAt(appCtx));
++            JSONObject userObj = res.body.optJSONObject("user");
++            String serverEmail = userObj != null ? userObj.optString("email", AuthSessionManager.getActiveEmail(appCtx))
++                    : AuthSessionManager.getActiveEmail(appCtx);
++            AuthSessionManager.saveSession(
++                    appCtx,
++                    token,
++                    serverEmail,
++                    serverRole,
++                    serverExpiresAt,
++                    AuthSessionManager.isRememberEmailEnabled(appCtx)
++            );
++            appCtx.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
++                    .edit()
++                    .putString(KEY_CURRENT_ROLE, serverRole)
++                    .putString(KEY_LAST_EMAIL, AuthValidator.normalizeEmail(serverEmail))
++                    .apply();
++            if (userObj != null) {
++                syncUserProfile(
++                        appCtx,
++                        serverEmail,
++                        userObj.optString("name", ""),
++                        userObj.optString("phone", ""),
++                        userObj.optString("address", "")
++                );
++            }
++            callback.onSuccess(serverRole, "Phiên đăng nhập hợp lệ");
++        });
+     }
+ 
++    /**
++     * Đăng ký tài khoản khách hàng mới qua REST API (/api/auth/register).
++     * Chỉ lưu phiên và hồ sơ khi máy chủ trả về thành công (HTTP 201).
++     */
++    public static void registerWithServer(
++            Context context,
++            String name,
++            String email,
++            String phone,
++            String password,
++            boolean rememberEmail,
++            AuthCallback callback
++    ) {
++        Context appCtx = context.getApplicationContext();
++        ApiClient.executeBackground(() -> {
++            try {
++                JSONObject body = new JSONObject();
++                body.put("name", name == null ? "" : name.trim());
++                body.put("email", AuthValidator.normalizeEmail(email));
++                body.put("phone", phone == null ? "" : phone.trim());
++                body.put("password", password == null ? "" : password);
++
++                ApiClient.ApiResponse res = ApiClient.requestDetailed("POST", "/auth/register", body, null);
++                if (res.networkError) {
++                    callback.onError(res.getServerMessage("Không thể kết nối máy chủ để đăng ký."), true);
++                    return;
++                }
++                if (!res.isSuccess() || res.body == null) {
++                    callback.onError(res.getServerMessage("Đăng ký tài khoản thất bại!"), false);
++                    return;
++                }
++
++                String token = res.body.optString("token", "");
++                String role = res.body.optString("role", AuthSessionManager.ROLE_CUSTOMER);
++                long expiresAt = res.body.optLong("expiresAt", 0L);
++                JSONObject userObj = res.body.optJSONObject("user");
++                String serverEmail = userObj != null
++                        ? userObj.optString("email", AuthValidator.normalizeEmail(email))
++                        : AuthValidator.normalizeEmail(email);
++                String serverName = userObj != null ? userObj.optString("name", name.trim()) : name.trim();
++                String serverPhone = userObj != null ? userObj.optString("phone", phone.trim()) : phone.trim();
++
++                AuthSessionManager.saveSession(appCtx, token, serverEmail, role, expiresAt, rememberEmail);
++                appCtx.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE)
++                        .edit()
++                        .putString(KEY_CURRENT_ROLE, role)
++                        .putString(KEY_LAST_EMAIL, serverEmail)
++                        .apply();
++                SharedPreferences profile = profileFor(appCtx, serverEmail);
++                profile.edit()
++                        .putString(profile_activity.KEY_NAME, serverName)
++                        .putString(profile_activity.KEY_EMAIL, serverEmail)
++                        .putString(profile_activity.KEY_PHONE, serverPhone)
++                        .putString(profile_activity.KEY_ADDRESS, "")
++                        .apply();
++
++                callback.onSuccess(role, "Đăng ký tài khoản " + serverEmail + " thành công!");
++            } catch (Exception e) {
++                callback.onError("Đã xảy ra lỗi khi đăng ký. Vui lòng thử lại.", false);
++            }
++        });
++    }
++
++    /**
++     * Đổi mật khẩu tài khoản đang đăng nhập thông qua REST API (/api/auth/password) có xác thực Bearer Token
++     * và xác minh mật khẩu hiện tại trên backend.
++     */
++    public static void changePasswordWithServer(
++            Context context,
++            String currentPassword,
++            String newPassword,
++            AuthCallback callback
++    ) {
++        Context appCtx = context.getApplicationContext();
++        String token = AuthSessionManager.getToken(appCtx);
++        if (!AuthSessionManager.isLoggedIn(appCtx) || token.isEmpty()) {
++            callback.onError("Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại!", false);
++            return;
++        }
++        ApiClient.executeBackground(() -> {
++            try {
++                JSONObject body = new JSONObject();
++                body.put("currentPassword", currentPassword == null ? "" : currentPassword);
++                body.put("newPassword", newPassword == null ? "" : newPassword);
++
++                ApiClient.ApiResponse res = ApiClient.requestDetailed("PUT", "/auth/password", body, token);
++                if (res.networkError) {
++                    callback.onError(res.getServerMessage("Không thể kết nối máy chủ. Mật khẩu chưa được thay đổi."), true);
++                    return;
++                }
++                if (!res.isSuccess() || res.body == null) {
++                    if (res.statusCode == 401 && res.getServerMessage("").toLowerCase(Locale.ROOT).contains("phiên")) {
++                        AuthSessionManager.clearSession(appCtx);
++                    }
++                    callback.onError(res.getServerMessage("Đổi mật khẩu thất bại!"), false);
++                    return;
++                }
++
++                String newToken = res.body.optString("token", "");
++                long expiresAt = res.body.optLong("expiresAt", 0L);
++                if (!newToken.isEmpty()) {
++                    AuthSessionManager.updateToken(appCtx, newToken, expiresAt);
++                }
++                AuthSessionManager.purgeLegacyPlaintextPasswords(appCtx);
++
++                callback.onSuccess(
++                        AuthSessionManager.getRole(appCtx),
++                        res.getServerMessage("Đã đổi mật khẩu thành công!")
++                );
++            } catch (Exception e) {
++                callback.onError("Đã xảy ra lỗi khi đổi mật khẩu. Vui lòng thử lại.", false);
++            }
++        });
++    }
++
++    /**
++     * Giữ chữ ký cũ cho tương thích; chỉ cập nhật hash cục bộ của tài khoản đang đăng nhập
++     * (không lưu plaintext, không gửi request thiếu mật khẩu hiện tại).
++     */
++    public static void setPassword(Context context, String newPassword) {
++        if (newPassword == null || newPassword.length() < AuthValidator.MIN_PASSWORD_LENGTH) return;
++        String currentEmail = AuthSessionManager.getActiveEmail(context);
++        if (currentEmail.isEmpty()) return;
++        updateUserPasswordHashByEmail(context, currentEmail, PasswordSecurity.hashPassword(newPassword));
++        AuthSessionManager.purgeLegacyPlaintextPasswords(context);
++    }
++
++    /**
++     * Giữ chữ ký cũ cho ProfilePersistenceTest (offline instrumented test).
++     * Không ghi đè tài khoản trùng email và luôn băm mật khẩu bằng PasswordSecurity (không lưu plaintext).
++     */
+     public static void registerAccount(Context context, String name, String email, String phone, String password) {
++        String normalizedEmail = AuthValidator.normalizeEmail(email);
++        if (normalizedEmail.isEmpty() || password == null || password.isEmpty()) return;
++
+         SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+         String usersJson = prefs.getString(KEY_USERS_LIST, "[]");
+         try {
+             JSONArray arr = new JSONArray(usersJson);
+-            JSONArray newArr = new JSONArray();
+             for (int i = 0; i < arr.length(); i++) {
+-                JSONObject u = arr.getJSONObject(i);
+-                if (!u.optString("email").equalsIgnoreCase(email)) {
+-                    newArr.put(u);
++                JSONObject existing = arr.getJSONObject(i);
++                if (normalizedEmail.equalsIgnoreCase(existing.optString("email", ""))) {
++                    // Không ghi đè tài khoản đã tồn tại
++                    return;
+                 }
+             }
+             JSONObject userObj = new JSONObject();
+-            userObj.put("name", name);
+-            userObj.put("email", email);
+-            userObj.put("phone", phone);
+-            userObj.put("password", password);
+-            newArr.put(userObj);
++            userObj.put("name", name == null ? "Khách hàng" : name.trim());
++            userObj.put("email", normalizedEmail);
++            userObj.put("phone", phone == null ? "" : phone.trim());
++            userObj.put("passwordHash", PasswordSecurity.hashPassword(password));
++            arr.put(userObj);
+ 
+             prefs.edit()
+-                    .putString(KEY_USERS_LIST, newArr.toString())
+-                    .putString(KEY_PASSWORD, password)
+-                    .putString(KEY_LAST_EMAIL, email)
+-                    .putString(KEY_LAST_PASS, password)
++                    .putString(KEY_USERS_LIST, arr.toString())
++                    .putString(KEY_LAST_EMAIL, normalizedEmail)
+                     .apply();
+-
+-            ApiClient.requestAsync("POST", "/auth/register", userObj);
++            AuthSessionManager.saveSession(context, "", normalizedEmail, AuthSessionManager.ROLE_CUSTOMER, 0L, true);
+         } catch (Exception ignored) {
+         }
+     }
+ 
++    /**
++     * Giữ chữ ký cũ cho ProfilePersistenceTest (offline instrumented test).
++     * Loại bỏ hoàn toàn cơ chế fallback chấp nhận mật khẩu mặc định "123456" hay email chưa đăng ký.
++     */
+     public static boolean authenticateCustomer(Context context, String email, String password) {
+-        try {
+-            JSONObject loginBody = new JSONObject();
+-            loginBody.put("email", email);
+-            loginBody.put("password", password);
+-            ApiClient.requestAsync("POST", "/auth/login", loginBody);
+-        } catch (Exception ignored) {
++        String normalizedEmail = AuthValidator.normalizeEmail(email);
++        if (normalizedEmail.isEmpty() || password == null || password.isEmpty()) {
++            return false;
+         }
+ 
+         SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+@@ -641,54 +920,44 @@ public class FoodDataManager {
+             JSONArray arr = new JSONArray(usersJson);
+             for (int i = 0; i < arr.length(); i++) {
+                 JSONObject u = arr.getJSONObject(i);
+-                if (u.optString("email").equalsIgnoreCase(email)) {
+-                    if (u.optString("password").equals(password)) {
+-                        SharedPreferences profile = profileFor(context, email);
+-                        if (!profile.contains(profile_activity.KEY_EMAIL)) {
+-                            profile.edit()
+-                                    .putString(profile_activity.KEY_NAME, u.optString("name", "Khách hàng"))
+-                                    .putString(profile_activity.KEY_EMAIL, email)
+-                                    .putString(profile_activity.KEY_PHONE, u.optString("phone", ""))
+-                                    .apply();
+-                        }
+-                        prefs.edit()
+-                                .putString(KEY_PASSWORD, password)
+-                                .putString(KEY_LAST_EMAIL, email)
+-                                .putString(KEY_LAST_PASS, password)
+-                                .apply();
+-                        return true;
+-                    } else {
++                if (normalizedEmail.equalsIgnoreCase(u.optString("email", ""))) {
++                    String storedHash = u.optString("passwordHash", "");
++                    boolean matched = !storedHash.isEmpty()
++                            && PasswordSecurity.verifyPassword(password, storedHash);
++                    if (!matched) {
+                         return false;
+                     }
++                    syncUserProfile(
++                            context,
++                            normalizedEmail,
++                            u.optString("name", "Khách hàng"),
++                            u.optString("phone", ""),
++                            ""
++                    );
++                    prefs.edit()
++                            .putString(KEY_LAST_EMAIL, normalizedEmail)
++                            .putString(KEY_CURRENT_ROLE, AuthSessionManager.ROLE_CUSTOMER)
++                            .apply();
++                    AuthSessionManager.saveSession(context, "", normalizedEmail, AuthSessionManager.ROLE_CUSTOMER, 0L, true);
++                    return true;
+                 }
+             }
+         } catch (Exception ignored) {
+         }
+-
+-        String savedDefaultPass = getPassword(context);
+-        if (password.equals(savedDefaultPass) || password.equals("123456")) {
+-            SharedPreferences profile = profileFor(context, email);
+-            if (!profile.contains(profile_activity.KEY_EMAIL)) {
+-                profile.edit().putString(profile_activity.KEY_EMAIL, email).apply();
+-            }
+-            prefs.edit()
+-                    .putString(KEY_LAST_EMAIL, email)
+-                    .putString(KEY_LAST_PASS, password)
+-                    .apply();
+-            return true;
+-        }
+         return false;
+     }
+ 
+-    private static void updateUserPasswordByEmail(Context context, String email, String newPass) {
++    private static void updateUserPasswordHashByEmail(Context context, String email, String newHash) {
++        String normalizedEmail = AuthValidator.normalizeEmail(email);
+         SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+         String usersJson = prefs.getString(KEY_USERS_LIST, "[]");
+         try {
+             JSONArray arr = new JSONArray(usersJson);
+             for (int i = 0; i < arr.length(); i++) {
+                 JSONObject u = arr.getJSONObject(i);
+-                if (u.optString("email").equalsIgnoreCase(email)) {
+-                    u.put("password", newPass);
++                if (normalizedEmail.equalsIgnoreCase(u.optString("email", ""))) {
++                    u.remove("password");
++                    u.put("passwordHash", newHash);
+                 }
+             }
+             prefs.edit().putString(KEY_USERS_LIST, arr.toString()).apply();
+@@ -697,13 +966,24 @@ public class FoodDataManager {
+     }
+ 
+     public static String getLastLoginEmail(Context context) {
++        String active = AuthSessionManager.getActiveEmail(context);
++        if (!active.isEmpty()) {
++            return active;
++        }
++        String remembered = AuthSessionManager.getRememberedEmail(context);
++        if (!remembered.isEmpty()) {
++            return remembered;
++        }
+         SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+         return prefs.getString(KEY_LAST_EMAIL, "buu@foodapp.vn");
+     }
+ 
++    /**
++     * Tuyệt đối không lưu và không tự động điền mật khẩu plaintext.
++     */
+     public static String getLastLoginPass(Context context) {
+-        SharedPreferences prefs = context.getSharedPreferences(PREFS_FOOD, Context.MODE_PRIVATE);
+-        return prefs.getString(KEY_LAST_PASS, "123456");
++        AuthSessionManager.purgeLegacyPlaintextPasswords(context);
++        return "";
+     }
+ 
+     public static void setupBottomNav(Activity activity, String activeTab) {
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/change_password_activity.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/change_password_activity.java
+index f488df0..119c985 100644
+--- a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/change_password_activity.java
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/change_password_activity.java
+@@ -1,56 +1,239 @@
+-package com.example.foodappproject;
+-
+-import android.os.Bundle;
+-import android.widget.Button;
+-import android.widget.EditText;
+-import android.widget.Toast;
+-
+-import androidx.activity.EdgeToEdge;
+-import androidx.appcompat.app.AppCompatActivity;
+-import androidx.core.graphics.Insets;
+-import androidx.core.view.ViewCompat;
+-import androidx.core.view.WindowInsetsCompat;
+-
+-public class change_password_activity extends AppCompatActivity {
+-
+-    @Override
+-    protected void onCreate(Bundle savedInstanceState) {
+-        super.onCreate(savedInstanceState);
+-        EdgeToEdge.enable(this);
+-        setContentView(R.layout.activity_change_password);
+-
+-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
+-            Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+-            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
+-            return insets;
+-        });
+-
+-        EditText edtOld = findViewById(R.id.edtOldPass);
+-        EditText edtNew = findViewById(R.id.edtNewPass);
+-        EditText edtConfirm = findViewById(R.id.edtConfirmPass);
+-        Button btnUpdate = findViewById(R.id.btnUpdatePassword);
+-
+-        btnUpdate.setOnClickListener(v -> {
+-            String oldPass = edtOld.getText().toString().trim();
+-            String newPass = edtNew.getText().toString().trim();
+-            String confirmPass = edtConfirm.getText().toString().trim();
+-
+-            if (newPass.isEmpty()) {
+-                edtNew.setError("Vui lòng nhập mật khẩu mới");
+-                return;
+-            }
+-            if (!newPass.equals(confirmPass)) {
+-                edtConfirm.setError("Mật khẩu xác nhận không khớp");
+-                return;
+-            }
+-
+-            FoodDataManager.setPassword(this, newPass);
+-            edtOld.setText("");
+-            edtNew.setText("");
+-            edtConfirm.setText("");
+-            Toast.makeText(this, "Đã đổi mật khẩu thành công!", Toast.LENGTH_SHORT).show();
+-        });
+-
+-        FoodDataManager.setupBottomNav(this, "lock");
+-    }
+-}
++package com.example.foodappproject;
++
++import android.content.Intent;
++import android.graphics.Color;
++import android.graphics.Typeface;
++import android.os.Bundle;
++import android.text.InputType;
++import android.view.View;
++import android.view.inputmethod.EditorInfo;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.ProgressBar;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import androidx.activity.EdgeToEdge;
++import androidx.appcompat.app.AppCompatActivity;
++import androidx.core.graphics.Insets;
++import androidx.core.view.ViewCompat;
++import androidx.core.view.WindowInsetsCompat;
++
++import java.util.Locale;
++
++public class change_password_activity extends AppCompatActivity {
++
++    private TextView tvCurrentAccount;
++    private EditText edtOld;
++    private EditText edtNew;
++    private EditText edtConfirm;
++    private TextView btnToggleOld;
++    private TextView btnToggleNew;
++    private TextView btnToggleConfirm;
++    private TextView tvStatus;
++    private ProgressBar progressBar;
++    private Button btnUpdate;
++
++    private boolean oldVisible = false;
++    private boolean newVisible = false;
++    private boolean confirmVisible = false;
++    private boolean isSubmitting = false;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        EdgeToEdge.enable(this);
++        setContentView(R.layout.activity_change_password);
++
++        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
++            Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
++            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
++            return insets;
++        });
++
++        tvCurrentAccount = findViewById(R.id.tvCurrentAccount);
++        edtOld = findViewById(R.id.edtOldPass);
++        edtNew = findViewById(R.id.edtNewPass);
++        edtConfirm = findViewById(R.id.edtConfirmPass);
++        btnToggleOld = findViewById(R.id.btnToggleOldPass);
++        btnToggleNew = findViewById(R.id.btnToggleNewPass);
++        btnToggleConfirm = findViewById(R.id.btnToggleConfirmPass);
++        tvStatus = findViewById(R.id.tvChangePassStatus);
++        progressBar = findViewById(R.id.progressChangePass);
++        btnUpdate = findViewById(R.id.btnUpdatePassword);
++
++        if (!ensureAuthenticated()) {
++            return;
++        }
++
++        btnToggleOld.setOnClickListener(v -> {
++            oldVisible = !oldVisible;
++            applyPasswordVisibility(edtOld, btnToggleOld, oldVisible);
++        });
++        btnToggleNew.setOnClickListener(v -> {
++            newVisible = !newVisible;
++            applyPasswordVisibility(edtNew, btnToggleNew, newVisible);
++        });
++        btnToggleConfirm.setOnClickListener(v -> {
++            confirmVisible = !confirmVisible;
++            applyPasswordVisibility(edtConfirm, btnToggleConfirm, confirmVisible);
++        });
++
++        edtConfirm.setOnEditorActionListener((v, actionId, event) -> {
++            if (actionId == EditorInfo.IME_ACTION_DONE) {
++                attemptChangePassword();
++                return true;
++            }
++            return false;
++        });
++
++        btnUpdate.setOnClickListener(v -> attemptChangePassword());
++
++        FoodDataManager.setupBottomNav(this, "lock");
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        if (ensureAuthenticated()) {
++            String email = AuthSessionManager.getActiveEmail(this);
++            tvCurrentAccount.setText("Tài khoản: " + email);
++        }
++    }
++
++    private boolean ensureAuthenticated() {
++        if (!AuthSessionManager.hasServerToken(this)) {
++            Toast.makeText(this, "Vui lòng đăng nhập để đổi mật khẩu!", Toast.LENGTH_LONG).show();
++            Intent intent = new Intent(this, login_activity.class);
++            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
++            startActivity(intent);
++            finish();
++            return false;
++        }
++        return true;
++    }
++
++    private void attemptChangePassword() {
++        if (isSubmitting) return;
++        if (!ensureAuthenticated()) return;
++
++        clearStatus();
++        edtOld.setError(null);
++        edtNew.setError(null);
++        edtConfirm.setError(null);
++
++        String oldPass = edtOld.getText().toString();
++        String newPass = edtNew.getText().toString();
++        String confirmPass = edtConfirm.getText().toString();
++
++        String oldErr = AuthValidator.validateLoginPassword(oldPass);
++        if (oldErr != null) {
++            String msg = "Vui lòng nhập mật khẩu hiện tại";
++            edtOld.setError(msg);
++            edtOld.requestFocus();
++            showError(msg);
++            return;
++        }
++
++        String newErr = AuthValidator.validateNewPassword(newPass);
++        if (newErr != null) {
++            edtNew.setError(newErr);
++            edtNew.requestFocus();
++            showError(newErr);
++            return;
++        }
++
++        if (newPass.equals(oldPass)) {
++            String msg = "Mật khẩu mới phải khác mật khẩu hiện tại";
++            edtNew.setError(msg);
++            edtNew.requestFocus();
++            showError(msg);
++            return;
++        }
++
++        String confirmErr = AuthValidator.validateConfirmPassword(newPass, confirmPass);
++        if (confirmErr != null) {
++            edtConfirm.setError(confirmErr);
++            edtConfirm.requestFocus();
++            showError(confirmErr);
++            return;
++        }
++
++        setLoading(true);
++        FoodDataManager.changePasswordWithServer(this, oldPass, newPass, new FoodDataManager.AuthCallback() {
++            @Override
++            public void onSuccess(String role, String message) {
++                runOnUiThread(() -> {
++                    if (isFinishing() || isDestroyed()) return;
++                    setLoading(false);
++                    edtOld.setText("");
++                    edtNew.setText("");
++                    edtConfirm.setText("");
++                    showSuccess(message);
++                    Toast.makeText(change_password_activity.this, message, Toast.LENGTH_LONG).show();
++                });
++            }
++
++            @Override
++            public void onError(String message, boolean isNetworkError) {
++                runOnUiThread(() -> {
++                    if (isFinishing() || isDestroyed()) return;
++                    setLoading(false);
++                    showError(message);
++                    if (!AuthSessionManager.hasServerToken(change_password_activity.this)) {
++                        ensureAuthenticated();
++                        return;
++                    }
++                    if (!isNetworkError && message != null && message.toLowerCase(Locale.ROOT).contains("hiện tại")) {
++                        edtOld.setError(message);
++                        edtOld.requestFocus();
++                    }
++                });
++            }
++        });
++    }
++
++    private void setLoading(boolean loading) {
++        isSubmitting = loading;
++        progressBar.setVisibility(loading ? View.VISIBLE : View.GONE);
++        btnUpdate.setEnabled(!loading);
++        edtOld.setEnabled(!loading);
++        edtNew.setEnabled(!loading);
++        edtConfirm.setEnabled(!loading);
++        btnUpdate.setText(loading ? "Đang cập nhật..." : "Cập Nhật Mật Khẩu");
++    }
++
++    private void showError(String message) {
++        tvStatus.setText(message);
++        tvStatus.setTextColor(Color.parseColor("#B71C1C"));
++        tvStatus.setBackgroundColor(Color.parseColor("#FFEBEE"));
++        tvStatus.setVisibility(View.VISIBLE);
++    }
++
++    private void showSuccess(String message) {
++        tvStatus.setText(message);
++        tvStatus.setTextColor(Color.parseColor("#1B5E20"));
++        tvStatus.setBackgroundColor(Color.parseColor("#E8F5E9"));
++        tvStatus.setVisibility(View.VISIBLE);
++    }
++
++    private void clearStatus() {
++        tvStatus.setText("");
++        tvStatus.setVisibility(View.GONE);
++    }
++
++    private void applyPasswordVisibility(EditText editText, TextView toggleView, boolean visible) {
++        int selection = editText.getSelectionEnd();
++        if (visible) {
++            editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
++            toggleView.setText("Ẩn");
++        } else {
++            editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
++            toggleView.setText("Hiện");
++        }
++        editText.setTypeface(Typeface.DEFAULT);
++        if (selection >= 0 && selection <= editText.getText().length()) {
++            editText.setSelection(selection);
++        }
++    }
++}
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/login_activity.java b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/login_activity.java
+index ac6b316..90e8949 100644
+--- a/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/login_activity.java
++++ b/lltmobile-app-trai-cay-ai/app/src/main/java/com/example/foodappproject/login_activity.java
+@@ -1,160 +1,434 @@
+-package com.example.foodappproject;
+-
+-import android.content.Intent;
+-import android.content.SharedPreferences;
+-import android.os.Bundle;
+-import android.widget.Button;
+-import android.widget.EditText;
+-import android.widget.LinearLayout;
+-import android.widget.Toast;
+-
+-import androidx.activity.EdgeToEdge;
+-import androidx.appcompat.app.AlertDialog;
+-import androidx.appcompat.app.AppCompatActivity;
+-import androidx.core.graphics.Insets;
+-import androidx.core.view.ViewCompat;
+-import androidx.core.view.WindowInsetsCompat;
+-
+-public class login_activity extends AppCompatActivity {
+-
+-    private static final String ADMIN_EMAIL_1 = "admin@fruit.vn";
+-    private static final String ADMIN_EMAIL_2 = "admin";
+-    private static final String ADMIN_PASS = "admin123";
+-
+-    private EditText edtEmail;
+-    private EditText edtPassword;
+-
+-    @Override
+-    protected void onCreate(Bundle savedInstanceState) {
+-        super.onCreate(savedInstanceState);
+-        EdgeToEdge.enable(this);
+-        setContentView(R.layout.activity_login);
+-
+-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
+-            Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+-            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
+-            return insets;
+-        });
+-
+-        FoodDataManager.setCurrentRole(this, "NONE");
+-
+-        edtEmail = findViewById(R.id.edtLoginEmail);
+-        edtPassword = findViewById(R.id.edtLoginPassword);
+-        Button btnLogin = findViewById(R.id.btnLogin);
+-        Button btnRegister = findViewById(R.id.btnRegisterDialog);
+-
+-        // Tự động điền lại tài khoản & mật khẩu đã đăng nhập/đăng ký gần nhất
+-        edtEmail.setText(FoodDataManager.getLastLoginEmail(this));
+-        edtPassword.setText(FoodDataManager.getLastLoginPass(this));
+-
+-        btnLogin.setOnClickListener(v -> {
+-            String email = edtEmail.getText().toString().trim();
+-            String pass = edtPassword.getText().toString().trim();
+-
+-            if (email.isEmpty()) {
+-                edtEmail.setError("Vui lòng nhập Email tài khoản");
+-                edtEmail.requestFocus();
+-                return;
+-            }
+-            if (pass.isEmpty()) {
+-                edtPassword.setError("Vui lòng nhập mật khẩu");
+-                edtPassword.requestFocus();
+-                return;
+-            }
+-
+-            // 1. Kiểm tra nếu là tài khoản ADMIN riêng
+-            if (email.equalsIgnoreCase(ADMIN_EMAIL_1) || email.equalsIgnoreCase(ADMIN_EMAIL_2)) {
+-                if (!pass.equals(ADMIN_PASS)) {
+-                    edtPassword.setError("Sai mật khẩu Admin!");
+-                    edtPassword.requestFocus();
+-                    Toast.makeText(this, "Sai mật khẩu tài khoản Admin!", Toast.LENGTH_SHORT).show();
+-                    return;
+-                }
+-                FoodDataManager.setCurrentRole(this, "ADMIN");
+-                Toast.makeText(this, "Đăng nhập quyền Quản trị viên (Admin) thành công!", Toast.LENGTH_SHORT).show();
+-                Intent intent = new Intent(login_activity.this, admin_activity.class);
+-                startActivity(intent);
+-                finish();
+-                return;
+-            }
+-
+-            // 2. Kiểm tra tài khoản KHÁCH MUA HÀNG riêng (tra cứu trong danh sách tài khoản đã lưu)
+-            if (!FoodDataManager.authenticateCustomer(this, email, pass)) {
+-                edtPassword.setError("Sai email hoặc mật khẩu!");
+-                edtPassword.requestFocus();
+-                Toast.makeText(this, "Sai thông tin tài khoản hoặc mật khẩu!", Toast.LENGTH_SHORT).show();
+-                return;
+-            }
+-
+-            FoodDataManager.setCurrentRole(this, "CUSTOMER");
+-            Toast.makeText(this, "Đăng nhập tài khoản mua hàng thành công!", Toast.LENGTH_SHORT).show();
+-            Intent intent = new Intent(login_activity.this, home_activity.class);
+-            startActivity(intent);
+-            finish();
+-        });
+-
+-        btnRegister.setOnClickListener(v -> showRegisterDialog());
+-    }
+-
+-    private void showRegisterDialog() {
+-        LinearLayout layout = new LinearLayout(this);
+-        layout.setOrientation(LinearLayout.VERTICAL);
+-        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+-        layout.setPadding(pad, pad / 2, pad, 0);
+-
+-        EditText inputName = new EditText(this);
+-        inputName.setHint("Họ và tên khách hàng");
+-        layout.addView(inputName);
+-
+-        EditText inputEmail = new EditText(this);
+-        inputEmail.setHint("Email đăng nhập");
+-        layout.addView(inputEmail);
+-
+-        EditText inputPhone = new EditText(this);
+-        inputPhone.setHint("Số điện thoại");
+-        layout.addView(inputPhone);
+-
+-        EditText inputPass = new EditText(this);
+-        inputPass.setHint("Mật khẩu");
+-        layout.addView(inputPass);
+-
+-        new AlertDialog.Builder(this)
+-                .setTitle("Đăng ký tài khoản mua hàng")
+-                .setView(layout)
+-                .setPositiveButton("Đăng ký", (dialog, which) -> {
+-                    String name = inputName.getText().toString().trim();
+-                    String email = inputEmail.getText().toString().trim();
+-                    String phone = inputPhone.getText().toString().trim();
+-                    String pass = inputPass.getText().toString().trim();
+-
+-                    if (name.isEmpty() || email.isEmpty() || pass.isEmpty()) {
+-                        Toast.makeText(this, "Vui lòng nhập đầy đủ họ tên, email và mật khẩu!", Toast.LENGTH_SHORT).show();
+-                        return;
+-                    }
+-                    if (email.equalsIgnoreCase(ADMIN_EMAIL_1) || email.equalsIgnoreCase(ADMIN_EMAIL_2)) {
+-                        Toast.makeText(this, "Email này dành riêng cho Admin, vui lòng chọn email khác!", Toast.LENGTH_LONG).show();
+-                        return;
+-                    }
+-
+-                    String finalPhone = phone;
+-
+-                    // Lưu vĩnh viễn tài khoản mới vào bộ nhớ
+-                    FoodDataManager.registerAccount(this, name, email, finalPhone, pass);
+-
+-                    SharedPreferences prefs = FoodDataManager.currentProfile(this);
+-                    prefs.edit()
+-                            .putString(profile_activity.KEY_NAME, name)
+-                            .putString(profile_activity.KEY_EMAIL, email)
+-                            .putString(profile_activity.KEY_ADDRESS, "")
+-                            .putString(profile_activity.KEY_PHONE, finalPhone)
+-                            .apply();
+-
+-                    FoodDataManager.setCurrentRole(this, "CUSTOMER");
+-                    Toast.makeText(this, "Đã tạo và lưu tài khoản " + email + " thành công!", Toast.LENGTH_SHORT).show();
+-                    startActivity(new Intent(login_activity.this, home_activity.class));
+-                    finish();
+-                })
+-                .setNegativeButton("Hủy", null)
+-                .show();
+-    }
+-}
++package com.example.foodappproject;
++
++import android.content.Intent;
++import android.graphics.Color;
++import android.graphics.Typeface;
++import android.os.Bundle;
++import android.text.InputType;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.inputmethod.EditorInfo;
++import android.widget.Button;
++import android.widget.CheckBox;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++import android.widget.ProgressBar;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import androidx.activity.EdgeToEdge;
++import androidx.appcompat.app.AlertDialog;
++import androidx.appcompat.app.AppCompatActivity;
++import androidx.core.graphics.Insets;
++import androidx.core.view.ViewCompat;
++import androidx.core.view.WindowInsetsCompat;
++
++import java.util.Locale;
++
++public class login_activity extends AppCompatActivity {
++
++    private EditText edtEmail;
++    private EditText edtPassword;
++    private TextView btnToggleLoginPassword;
++    private CheckBox cbRememberEmail;
++    private TextView tvLoginError;
++    private ProgressBar progressLogin;
++    private Button btnLogin;
++    private Button btnRegister;
++
++    private boolean isLoginPasswordVisible = false;
++    private boolean isSubmitting = false;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        EdgeToEdge.enable(this);
++        setContentView(R.layout.activity_login);
++
++        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
++            Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
++            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
++            return insets;
++        });
++
++        AuthSessionManager.purgeLegacyPlaintextPasswords(this);
++
++        edtEmail = findViewById(R.id.edtLoginEmail);
++        edtPassword = findViewById(R.id.edtLoginPassword);
++        btnToggleLoginPassword = findViewById(R.id.btnToggleLoginPassword);
++        cbRememberEmail = findViewById(R.id.cbRememberEmail);
++        tvLoginError = findViewById(R.id.tvLoginError);
++        progressLogin = findViewById(R.id.progressLogin);
++        btnLogin = findViewById(R.id.btnLogin);
++        btnRegister = findViewById(R.id.btnRegisterDialog);
++
++        // Chỉ khôi phục email đã ghi nhớ, tuyệt đối không lưu hay tự điền mật khẩu
++        boolean rememberEnabled = AuthSessionManager.isRememberEmailEnabled(this);
++        cbRememberEmail.setChecked(rememberEnabled);
++        if (rememberEnabled) {
++            String rememberedEmail = AuthSessionManager.getRememberedEmail(this);
++            if (!rememberedEmail.isEmpty()) {
++                edtEmail.setText(rememberedEmail);
++                edtEmail.setSelection(rememberedEmail.length());
++            }
++        }
++        edtPassword.setText("");
++
++        btnToggleLoginPassword.setOnClickListener(v -> {
++            isLoginPasswordVisible = !isLoginPasswordVisible;
++            applyPasswordVisibility(edtPassword, btnToggleLoginPassword, isLoginPasswordVisible);
++        });
++
++        edtPassword.setOnEditorActionListener((v, actionId, event) -> {
++            if (actionId == EditorInfo.IME_ACTION_DONE) {
++                attemptLogin();
++                return true;
++            }
++            return false;
++        });
++
++        btnLogin.setOnClickListener(v -> attemptLogin());
++        btnRegister.setOnClickListener(v -> showRegisterDialog());
++
++        // Nếu thiết bị đang có token phiên hợp lệ, xác minh lại với backend để tự vào đúng màn hình
++        if (AuthSessionManager.hasServerToken(this)) {
++            resumeExistingSession();
++        }
++    }
++
++    private void resumeExistingSession() {
++        setLoginLoading(true, "Đang kiểm tra phiên đăng nhập...");
++        FoodDataManager.verifySessionWithServer(this, new FoodDataManager.AuthCallback() {
++            @Override
++            public void onSuccess(String role, String message) {
++                runOnUiThread(() -> {
++                    if (isFinishing() || isDestroyed()) return;
++                    setLoginLoading(false, null);
++                    navigateByRole(role);
++                });
++            }
++
++            @Override
++            public void onError(String message, boolean isNetworkError) {
++                runOnUiThread(() -> {
++                    if (isFinishing() || isDestroyed()) return;
++                    setLoginLoading(false, null);
++                    if (isNetworkError) {
++                        showLoginError("Không thể kết nối máy chủ để khôi phục phiên. Vui lòng đăng nhập lại khi backend sẵn sàng.");
++                    }
++                });
++            }
++        });
++    }
++
++    private void attemptLogin() {
++        if (isSubmitting) return;
++
++        clearLoginError();
++        edtEmail.setError(null);
++        edtPassword.setError(null);
++
++        String email = edtEmail.getText().toString().trim();
++        String password = edtPassword.getText().toString();
++
++        String emailError = AuthValidator.validateEmail(email, true);
++        if (emailError != null) {
++            edtEmail.setError(emailError);
++            edtEmail.requestFocus();
++            showLoginError(emailError);
++            return;
++        }
++
++        String passError = AuthValidator.validateLoginPassword(password);
++        if (passError != null) {
++            edtPassword.setError(passError);
++            edtPassword.requestFocus();
++            showLoginError(passError);
++            return;
++        }
++
++        boolean rememberEmail = cbRememberEmail.isChecked();
++        setLoginLoading(true, "Đang đăng nhập...");
++
++        FoodDataManager.loginWithServer(this, email, password, rememberEmail, new FoodDataManager.AuthCallback() {
++            @Override
++            public void onSuccess(String role, String message) {
++                runOnUiThread(() -> {
++                    if (isFinishing() || isDestroyed()) return;
++                    setLoginLoading(false, null);
++                    Toast.makeText(login_activity.this, message, Toast.LENGTH_SHORT).show();
++                    navigateByRole(role);
++                });
++            }
++
++            @Override
++            public void onError(String message, boolean isNetworkError) {
++                runOnUiThread(() -> {
++                    if (isFinishing() || isDestroyed()) return;
++                    setLoginLoading(false, null);
++                    showLoginError(message);
++                    if (!isNetworkError) {
++                        edtPassword.setError(message);
++                        edtPassword.requestFocus();
++                    }
++                });
++            }
++        });
++    }
++
++    private void navigateByRole(String role) {
++        Class<?> target = AuthSessionManager.ROLE_ADMIN.equalsIgnoreCase(role)
++                ? admin_activity.class
++                : home_activity.class;
++        Intent intent = new Intent(login_activity.this, target);
++        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
++        startActivity(intent);
++        finish();
++    }
++
++    private void setLoginLoading(boolean loading, String buttonLabel) {
++        isSubmitting = loading;
++        progressLogin.setVisibility(loading ? View.VISIBLE : View.GONE);
++        btnLogin.setEnabled(!loading);
++        btnRegister.setEnabled(!loading);
++        edtEmail.setEnabled(!loading);
++        edtPassword.setEnabled(!loading);
++        cbRememberEmail.setEnabled(!loading);
++        btnLogin.setText(loading && buttonLabel != null ? buttonLabel : "Đăng nhập");
++    }
++
++    private void showLoginError(String message) {
++        tvLoginError.setText(message);
++        tvLoginError.setVisibility(View.VISIBLE);
++    }
++
++    private void clearLoginError() {
++        tvLoginError.setText("");
++        tvLoginError.setVisibility(View.GONE);
++    }
++
++    private void applyPasswordVisibility(EditText editText, TextView toggleView, boolean visible) {
++        int selection = editText.getSelectionEnd();
++        if (visible) {
++            editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
++            toggleView.setText("Ẩn");
++        } else {
++            editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
++            toggleView.setText("Hiện");
++        }
++        editText.setTypeface(Typeface.DEFAULT);
++        if (selection >= 0 && selection <= editText.getText().length()) {
++            editText.setSelection(selection);
++        }
++    }
++
++    private int dp(int val) {
++        return (int) (val * getResources().getDisplayMetrics().density);
++    }
++
++    private void showRegisterDialog() {
++        if (isSubmitting) return;
++
++        ScrollView scrollView = new ScrollView(this);
++        LinearLayout layout = new LinearLayout(this);
++        layout.setOrientation(LinearLayout.VERTICAL);
++        layout.setPadding(dp(20), dp(12), dp(20), dp(8));
++        scrollView.addView(layout);
++
++        EditText inputName = createDialogInput("Họ và tên khách hàng *", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PERSON_NAME);
++        layout.addView(inputName);
++
++        EditText inputEmail = createDialogInput("Email đăng nhập *", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
++        layout.addView(inputEmail);
++
++        EditText inputPhone = createDialogInput("Số điện thoại (tùy chọn, 9-15 số)", InputType.TYPE_CLASS_PHONE);
++        layout.addView(inputPhone);
++
++        EditText inputPass = createDialogInput("Mật khẩu (tối thiểu 6 ký tự) *", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
++        layout.addView(inputPass);
++
++        EditText inputConfirmPass = createDialogInput("Xác nhận mật khẩu *", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
++        layout.addView(inputConfirmPass);
++
++        CheckBox cbShowRegPass = new CheckBox(this);
++        cbShowRegPass.setText("Hiện mật khẩu");
++        cbShowRegPass.setTextColor(Color.parseColor("#1B5E20"));
++        cbShowRegPass.setOnCheckedChangeListener((buttonView, isChecked) -> {
++            int type = isChecked
++                    ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
++                    : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
++            int pSel = inputPass.getSelectionEnd();
++            int cSel = inputConfirmPass.getSelectionEnd();
++            inputPass.setInputType(type);
++            inputConfirmPass.setInputType(type);
++            inputPass.setTypeface(Typeface.DEFAULT);
++            inputConfirmPass.setTypeface(Typeface.DEFAULT);
++            if (pSel >= 0) inputPass.setSelection(Math.min(pSel, inputPass.getText().length()));
++            if (cSel >= 0) inputConfirmPass.setSelection(Math.min(cSel, inputConfirmPass.getText().length()));
++        });
++        layout.addView(cbShowRegPass);
++
++        TextView tvRegError = new TextView(this);
++        tvRegError.setTextColor(Color.parseColor("#B71C1C"));
++        tvRegError.setBackgroundColor(Color.parseColor("#FFEBEE"));
++        tvRegError.setPadding(dp(10), dp(8), dp(10), dp(8));
++        tvRegError.setTextSize(13f);
++        tvRegError.setTypeface(null, Typeface.BOLD);
++        tvRegError.setVisibility(View.GONE);
++        LinearLayout.LayoutParams errLp = new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT
++        );
++        errLp.topMargin = dp(8);
++        tvRegError.setLayoutParams(errLp);
++        layout.addView(tvRegError);
++
++        ProgressBar regProgress = new ProgressBar(this);
++        regProgress.setVisibility(View.GONE);
++        LinearLayout.LayoutParams progLp = new LinearLayout.LayoutParams(dp(28), dp(28));
++        progLp.gravity = Gravity.CENTER_HORIZONTAL;
++        progLp.topMargin = dp(8);
++        regProgress.setLayoutParams(progLp);
++        layout.addView(regProgress);
++
++        AlertDialog dialog = new AlertDialog.Builder(this)
++                .setTitle("Đăng ký tài khoản mua hàng")
++                .setView(scrollView)
++                .setPositiveButton("Đăng ký", null)
++                .setNegativeButton("Hủy", null)
++                .create();
++
++        dialog.setOnShowListener(d -> {
++            Button positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
++            Button negativeBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
++            final boolean[] regSubmitting = {false};
++
++            positiveBtn.setOnClickListener(v -> {
++                if (regSubmitting[0]) return;
++
++                tvRegError.setVisibility(View.GONE);
++                inputName.setError(null);
++                inputEmail.setError(null);
++                inputPhone.setError(null);
++                inputPass.setError(null);
++                inputConfirmPass.setError(null);
++
++                String name = inputName.getText().toString().trim();
++                String email = inputEmail.getText().toString().trim();
++                String phone = inputPhone.getText().toString().trim();
++                String pass = inputPass.getText().toString();
++                String confirm = inputConfirmPass.getText().toString();
++
++                String nameErr = AuthValidator.validateFullName(name);
++                if (nameErr != null) {
++                    inputName.setError(nameErr);
++                    inputName.requestFocus();
++                    tvRegError.setText(nameErr);
++                    tvRegError.setVisibility(View.VISIBLE);
++                    return;
++                }
++
++                String emailErr = AuthValidator.validateEmail(email, false);
++                if (emailErr != null) {
++                    inputEmail.setError(emailErr);
++                    inputEmail.requestFocus();
++                    tvRegError.setText(emailErr);
++                    tvRegError.setVisibility(View.VISIBLE);
++                    return;
++                }
++
++                String phoneErr = AuthValidator.validatePhone(phone);
++                if (phoneErr != null) {
++                    inputPhone.setError(phoneErr);
++                    inputPhone.requestFocus();
++                    tvRegError.setText(phoneErr);
++                    tvRegError.setVisibility(View.VISIBLE);
++                    return;
++                }
++
++                String passErr = AuthValidator.validateNewPassword(pass);
++                if (passErr != null) {
++                    inputPass.setError(passErr);
++                    inputPass.requestFocus();
++                    tvRegError.setText(passErr);
++                    tvRegError.setVisibility(View.VISIBLE);
++                    return;
++                }
++
++                String confirmErr = AuthValidator.validateConfirmPassword(pass, confirm);
++                if (confirmErr != null) {
++                    inputConfirmPass.setError(confirmErr);
++                    inputConfirmPass.requestFocus();
++                    tvRegError.setText(confirmErr);
++                    tvRegError.setVisibility(View.VISIBLE);
++                    return;
++                }
++
++                regSubmitting[0] = true;
++                regProgress.setVisibility(View.VISIBLE);
++                positiveBtn.setEnabled(false);
++                negativeBtn.setEnabled(false);
++                positiveBtn.setText("Đang đăng ký...");
++                dialog.setCancelable(false);
++
++                FoodDataManager.registerWithServer(
++                        login_activity.this,
++                        name,
++                        email,
++                        phone,
++                        pass,
++                        cbRememberEmail.isChecked(),
++                        new FoodDataManager.AuthCallback() {
++                            @Override
++                            public void onSuccess(String role, String message) {
++                                runOnUiThread(() -> {
++                                    if (isFinishing() || isDestroyed()) return;
++                                    regSubmitting[0] = false;
++                                    if (dialog.isShowing()) dialog.dismiss();
++                                    Toast.makeText(login_activity.this, message, Toast.LENGTH_SHORT).show();
++                                    navigateByRole(role);
++                                });
++                            }
++
++                            @Override
++                            public void onError(String message, boolean isNetworkError) {
++                                runOnUiThread(() -> {
++                                    if (isFinishing() || isDestroyed()) return;
++                                    regSubmitting[0] = false;
++                                    regProgress.setVisibility(View.GONE);
++                                    positiveBtn.setEnabled(true);
++                                    negativeBtn.setEnabled(true);
++                                    positiveBtn.setText("Đăng ký");
++                                    dialog.setCancelable(true);
++                                    tvRegError.setText(message);
++                                    tvRegError.setVisibility(View.VISIBLE);
++                                    if (!isNetworkError && message != null && message.toLowerCase(Locale.ROOT).contains("email")) {
++                                        inputEmail.setError(message);
++                                        inputEmail.requestFocus();
++                                    }
++                                });
++                            }
++                        }
++                );
++            });
++        });
++
++        dialog.show();
++    }
++
++    private EditText createDialogInput(String hint, int inputType) {
++        EditText input = new EditText(this);
++        input.setHint(hint);
++        input.setInputType(inputType);
++        input.setSingleLine(true);
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT
++        );
++        lp.bottomMargin = dp(8);
++        input.setLayoutParams(lp);
++        return input;
++    }
++}
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_change_password.xml b/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_change_password.xml
+index 522df9f..5989fda 100644
+--- a/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_change_password.xml
++++ b/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_change_password.xml
+@@ -1,180 +1,275 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:app="http://schemas.android.com/apk/res-auto"
+-    android:id="@+id/main"
+-    android:layout_width="match_parent"
+-    android:layout_height="match_parent"
+-    android:background="#F1F8E9">
+-
+-    <TextView
+-        android:id="@+id/tvLockHeader"
+-        android:layout_width="wrap_content"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="24dp"
+-        android:text="Bảo Mật &amp; Đổi Mật Khẩu"
+-        android:textColor="#1B5E20"
+-        android:textSize="24sp"
+-        android:textStyle="bold"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toTopOf="parent" />
+-
+-    <EditText
+-        android:id="@+id/edtOldPass"
+-        android:layout_width="0dp"
+-        android:layout_height="60dp"
+-        android:layout_marginStart="24dp"
+-        android:layout_marginTop="36dp"
+-        android:layout_marginEnd="24dp"
+-        android:background="@drawable/bg_brown_field"
+-        android:drawableEnd="@drawable/lock"
+-        android:drawablePadding="12dp"
+-        android:drawableTint="#FFFFFF"
+-        android:hint="Mật khẩu hiện tại"
+-        android:inputType="textPassword"
+-        android:paddingStart="20dp"
+-        android:paddingEnd="16dp"
+-        android:textColor="#FFFFFF"
+-        android:textColorHint="#C8E6C9"
+-        android:textSize="16sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/tvLockHeader" />
+-
+-    <EditText
+-        android:id="@+id/edtNewPass"
+-        android:layout_width="0dp"
+-        android:layout_height="60dp"
+-        android:layout_marginStart="24dp"
+-        android:layout_marginTop="16dp"
+-        android:layout_marginEnd="24dp"
+-        android:background="@drawable/bg_brown_field"
+-        android:drawableEnd="@drawable/lock"
+-        android:drawablePadding="12dp"
+-        android:drawableTint="#FFFFFF"
+-        android:hint="Mật khẩu mới"
+-        android:inputType="textPassword"
+-        android:paddingStart="20dp"
+-        android:paddingEnd="16dp"
+-        android:textColor="#FFFFFF"
+-        android:textColorHint="#C8E6C9"
+-        android:textSize="16sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/edtOldPass" />
+-
+-    <EditText
+-        android:id="@+id/edtConfirmPass"
+-        android:layout_width="0dp"
+-        android:layout_height="60dp"
+-        android:layout_marginStart="24dp"
+-        android:layout_marginTop="16dp"
+-        android:layout_marginEnd="24dp"
+-        android:background="@drawable/bg_brown_field"
+-        android:drawableEnd="@drawable/lock"
+-        android:drawablePadding="12dp"
+-        android:drawableTint="#FFFFFF"
+-        android:hint="Xác nhận mật khẩu mới"
+-        android:inputType="textPassword"
+-        android:paddingStart="20dp"
+-        android:paddingEnd="16dp"
+-        android:textColor="#FFFFFF"
+-        android:textColorHint="#C8E6C9"
+-        android:textSize="16sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/edtNewPass" />
+-
+-    <Button
+-        android:id="@+id/btnUpdatePassword"
+-        android:layout_width="0dp"
+-        android:layout_height="56dp"
+-        android:layout_marginStart="24dp"
+-        android:layout_marginTop="28dp"
+-        android:layout_marginEnd="24dp"
+-        android:backgroundTint="#E65100"
+-        android:text="Cập Nhật Mật Khẩu"
+-        android:textAllCaps="false"
+-        android:textColor="#FFFFFF"
+-        android:textSize="18sp"
+-        android:textStyle="bold"
+-        app:cornerRadius="28dp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/edtConfirmPass" />
+-
+-    <View
+-        android:id="@+id/dividerBottom"
+-        android:layout_width="match_parent"
+-        android:layout_height="1.5dp"
+-        android:background="#2E7D32"
+-        app:layout_constraintBottom_toTopOf="@id/bottomNavContainer" />
+-
+-    <LinearLayout
+-        android:id="@+id/bottomNavContainer"
+-        android:layout_width="match_parent"
+-        android:layout_height="72dp"
+-        android:background="#F1F8E9"
+-        android:gravity="center_vertical"
+-        android:orientation="horizontal"
+-        android:paddingStart="8dp"
+-        android:paddingEnd="8dp"
+-        app:layout_constraintBottom_toBottomOf="parent">
+-
+-        <ImageButton
+-            android:id="@+id/navHome"
+-            android:layout_width="0dp"
+-            android:layout_height="48dp"
+-            android:layout_weight="1"
+-            android:background="?attr/selectableItemBackgroundBorderless"
+-            android:contentDescription="Home"
+-            android:padding="8dp"
+-            android:scaleType="fitCenter"
+-            android:src="@drawable/home" />
+-
+-        <ImageButton
+-            android:id="@+id/navLock"
+-            android:layout_width="0dp"
+-            android:layout_height="48dp"
+-            android:layout_weight="1"
+-            android:background="?attr/selectableItemBackgroundBorderless"
+-            android:contentDescription="Security"
+-            android:padding="8dp"
+-            android:scaleType="fitCenter"
+-            android:src="@drawable/lock" />
+-
+-        <ImageButton
+-            android:id="@+id/navAdd"
+-            android:layout_width="0dp"
+-            android:layout_height="56dp"
+-            android:layout_weight="1"
+-            android:background="?attr/selectableItemBackgroundBorderless"
+-            android:contentDescription="Add"
+-            android:padding="4dp"
+-            android:scaleType="fitCenter"
+-            android:src="@drawable/add" />
+-
+-        <ImageButton
+-            android:id="@+id/navMoney"
+-            android:layout_width="0dp"
+-            android:layout_height="48dp"
+-            android:layout_weight="1"
+-            android:background="?attr/selectableItemBackgroundBorderless"
+-            android:contentDescription="Cart"
+-            android:padding="8dp"
+-            android:scaleType="fitCenter"
+-            android:src="@drawable/money" />
+-
+-        <ImageButton
+-            android:id="@+id/navProfile"
+-            android:layout_width="0dp"
+-            android:layout_height="48dp"
+-            android:layout_weight="1"
+-            android:background="?attr/selectableItemBackgroundBorderless"
+-            android:contentDescription="Profile"
+-            android:padding="8dp"
+-            android:scaleType="fitCenter"
+-            android:src="@drawable/profile" />
+-    </LinearLayout>
+-
+-</androidx.constraintlayout.widget.ConstraintLayout>
++<?xml version="1.0" encoding="utf-8"?>
++<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:id="@+id/main"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="#F1F8E9">
++
++    <ScrollView
++        android:layout_width="0dp"
++        android:layout_height="0dp"
++        android:fillViewport="true"
++        app:layout_constraintBottom_toTopOf="@id/dividerBottom"
++        app:layout_constraintEnd_toEndOf="parent"
++        app:layout_constraintStart_toStartOf="parent"
++        app:layout_constraintTop_toTopOf="parent">
++
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:gravity="center_horizontal"
++            android:orientation="vertical"
++            android:paddingStart="24dp"
++            android:paddingTop="24dp"
++            android:paddingEnd="24dp"
++            android:paddingBottom="24dp">
++
++            <TextView
++                android:id="@+id/tvLockHeader"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="Bảo Mật &amp; Đổi Mật Khẩu"
++                android:textColor="#1B5E20"
++                android:textSize="24sp"
++                android:textStyle="bold" />
++
++            <TextView
++                android:id="@+id/tvCurrentAccount"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="8dp"
++                android:gravity="center"
++                android:text="Tài khoản đang đăng nhập"
++                android:textColor="#33691E"
++                android:textSize="14sp"
++                android:textStyle="bold" />
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="58dp"
++                android:layout_marginTop="24dp"
++                android:background="@drawable/bg_brown_field"
++                android:gravity="center_vertical"
++                android:orientation="horizontal"
++                android:paddingStart="20dp"
++                android:paddingEnd="10dp">
++
++                <EditText
++                    android:id="@+id/edtOldPass"
++                    android:layout_width="0dp"
++                    android:layout_height="match_parent"
++                    android:layout_weight="1"
++                    android:background="@android:color/transparent"
++                    android:hint="Mật khẩu hiện tại"
++                    android:imeOptions="actionNext"
++                    android:inputType="textPassword"
++                    android:maxLines="1"
++                    android:textColor="#FFFFFF"
++                    android:textColorHint="#C8E6C9"
++                    android:textSize="16sp" />
++
++                <TextView
++                    android:id="@+id/btnToggleOldPass"
++                    android:layout_width="wrap_content"
++                    android:layout_height="44dp"
++                    android:clickable="true"
++                    android:contentDescription="Hiện hoặc ẩn mật khẩu hiện tại"
++                    android:focusable="true"
++                    android:gravity="center"
++                    android:paddingStart="10dp"
++                    android:paddingEnd="10dp"
++                    android:text="Hiện"
++                    android:textColor="#C8E6C9"
++                    android:textSize="13.5sp"
++                    android:textStyle="bold" />
++            </LinearLayout>
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="58dp"
++                android:layout_marginTop="14dp"
++                android:background="@drawable/bg_brown_field"
++                android:gravity="center_vertical"
++                android:orientation="horizontal"
++                android:paddingStart="20dp"
++                android:paddingEnd="10dp">
++
++                <EditText
++                    android:id="@+id/edtNewPass"
++                    android:layout_width="0dp"
++                    android:layout_height="match_parent"
++                    android:layout_weight="1"
++                    android:background="@android:color/transparent"
++                    android:hint="Mật khẩu mới (tối thiểu 6 ký tự)"
++                    android:imeOptions="actionNext"
++                    android:inputType="textPassword"
++                    android:maxLines="1"
++                    android:textColor="#FFFFFF"
++                    android:textColorHint="#C8E6C9"
++                    android:textSize="16sp" />
++
++                <TextView
++                    android:id="@+id/btnToggleNewPass"
++                    android:layout_width="wrap_content"
++                    android:layout_height="44dp"
++                    android:clickable="true"
++                    android:contentDescription="Hiện hoặc ẩn mật khẩu mới"
++                    android:focusable="true"
++                    android:gravity="center"
++                    android:paddingStart="10dp"
++                    android:paddingEnd="10dp"
++                    android:text="Hiện"
++                    android:textColor="#C8E6C9"
++                    android:textSize="13.5sp"
++                    android:textStyle="bold" />
++            </LinearLayout>
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="58dp"
++                android:layout_marginTop="14dp"
++                android:background="@drawable/bg_brown_field"
++                android:gravity="center_vertical"
++                android:orientation="horizontal"
++                android:paddingStart="20dp"
++                android:paddingEnd="10dp">
++
++                <EditText
++                    android:id="@+id/edtConfirmPass"
++                    android:layout_width="0dp"
++                    android:layout_height="match_parent"
++                    android:layout_weight="1"
++                    android:background="@android:color/transparent"
++                    android:hint="Xác nhận mật khẩu mới"
++                    android:imeOptions="actionDone"
++                    android:inputType="textPassword"
++                    android:maxLines="1"
++                    android:textColor="#FFFFFF"
++                    android:textColorHint="#C8E6C9"
++                    android:textSize="16sp" />
++
++                <TextView
++                    android:id="@+id/btnToggleConfirmPass"
++                    android:layout_width="wrap_content"
++                    android:layout_height="44dp"
++                    android:clickable="true"
++                    android:contentDescription="Hiện hoặc ẩn xác nhận mật khẩu"
++                    android:focusable="true"
++                    android:gravity="center"
++                    android:paddingStart="10dp"
++                    android:paddingEnd="10dp"
++                    android:text="Hiện"
++                    android:textColor="#C8E6C9"
++                    android:textSize="13.5sp"
++                    android:textStyle="bold" />
++            </LinearLayout>
++
++            <TextView
++                android:id="@+id/tvChangePassStatus"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="12dp"
++                android:padding="10dp"
++                android:textSize="13.5sp"
++                android:textStyle="bold"
++                android:visibility="gone" />
++
++            <ProgressBar
++                android:id="@+id/progressChangePass"
++                android:layout_width="32dp"
++                android:layout_height="32dp"
++                android:layout_marginTop="10dp"
++                android:indeterminateTint="#2E7D32"
++                android:visibility="gone" />
++
++            <Button
++                android:id="@+id/btnUpdatePassword"
++                android:layout_width="match_parent"
++                android:layout_height="56dp"
++                android:layout_marginTop="20dp"
++                android:backgroundTint="#E65100"
++                android:text="Cập Nhật Mật Khẩu"
++                android:textAllCaps="false"
++                android:textColor="#FFFFFF"
++                android:textSize="18sp"
++                android:textStyle="bold"
++                app:cornerRadius="28dp" />
++        </LinearLayout>
++    </ScrollView>
++
++    <View
++        android:id="@+id/dividerBottom"
++        android:layout_width="match_parent"
++        android:layout_height="1.5dp"
++        android:background="#2E7D32"
++        app:layout_constraintBottom_toTopOf="@id/bottomNavContainer" />
++
++    <LinearLayout
++        android:id="@+id/bottomNavContainer"
++        android:layout_width="match_parent"
++        android:layout_height="72dp"
++        android:background="#F1F8E9"
++        android:gravity="center_vertical"
++        android:orientation="horizontal"
++        android:paddingStart="8dp"
++        android:paddingEnd="8dp"
++        app:layout_constraintBottom_toBottomOf="parent">
++
++        <ImageButton
++            android:id="@+id/navHome"
++            android:layout_width="0dp"
++            android:layout_height="48dp"
++            android:layout_weight="1"
++            android:background="?attr/selectableItemBackgroundBorderless"
++            android:contentDescription="Home"
++            android:padding="8dp"
++            android:scaleType="fitCenter"
++            android:src="@drawable/home" />
++
++        <ImageButton
++            android:id="@+id/navLock"
++            android:layout_width="0dp"
++            android:layout_height="48dp"
++            android:layout_weight="1"
++            android:background="?attr/selectableItemBackgroundBorderless"
++            android:contentDescription="Security"
++            android:padding="8dp"
++            android:scaleType="fitCenter"
++            android:src="@drawable/lock" />
++
++        <ImageButton
++            android:id="@+id/navAdd"
++            android:layout_width="0dp"
++            android:layout_height="56dp"
++            android:layout_weight="1"
++            android:background="?attr/selectableItemBackgroundBorderless"
++            android:contentDescription="Add"
++            android:padding="4dp"
++            android:scaleType="fitCenter"
++            android:src="@drawable/add" />
++
++        <ImageButton
++            android:id="@+id/navMoney"
++            android:layout_width="0dp"
++            android:layout_height="48dp"
++            android:layout_weight="1"
++            android:background="?attr/selectableItemBackgroundBorderless"
++            android:contentDescription="Cart"
++            android:padding="8dp"
++            android:scaleType="fitCenter"
++            android:src="@drawable/money" />
++
++        <ImageButton
++            android:id="@+id/navProfile"
++            android:layout_width="0dp"
++            android:layout_height="48dp"
++            android:layout_weight="1"
++            android:background="?attr/selectableItemBackgroundBorderless"
++            android:contentDescription="Profile"
++            android:padding="8dp"
++            android:scaleType="fitCenter"
++            android:src="@drawable/profile" />
++    </LinearLayout>
++
++</androidx.constraintlayout.widget.ConstraintLayout>
+diff --git a/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_login.xml b/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_login.xml
+index 4090e77..ad9f3bf 100644
+--- a/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_login.xml
++++ b/lltmobile-app-trai-cay-ai/app/src/main/res/layout/activity_login.xml
+@@ -1,130 +1,170 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:app="http://schemas.android.com/apk/res-auto"
+-    android:id="@+id/main"
+-    android:layout_width="match_parent"
+-    android:layout_height="match_parent"
+-    android:background="#F1F8E9">
+-
+-    <TextView
+-        android:id="@+id/tvLogoEmoji"
+-        android:layout_width="104dp"
+-        android:layout_height="104dp"
+-        android:layout_marginTop="44dp"
+-        android:background="@drawable/radius"
+-        android:elevation="4dp"
+-        android:gravity="center"
+-        android:text="🍉"
+-        android:textSize="48sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toTopOf="parent" />
+-
+-    <TextView
+-        android:id="@+id/tvAppName"
+-        android:layout_width="wrap_content"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="16dp"
+-        android:text="TRÁI CÂY CẮT SẴN"
+-        android:textColor="#1B5E20"
+-        android:textSize="27sp"
+-        android:textStyle="bold"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/tvLogoEmoji" />
+-
+-    <TextView
+-        android:id="@+id/tvAppSlogan"
+-        android:layout_width="wrap_content"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="4dp"
+-        android:text="Gọt sẵn tươi ngon • Tặng kèm muối chấm • Giao lạnh 30p"
+-        android:textColor="#33691E"
+-        android:textSize="13.5sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/tvAppName" />
+-
+-    <EditText
+-        android:id="@+id/edtLoginEmail"
+-        android:layout_width="0dp"
+-        android:layout_height="60dp"
+-        android:layout_marginStart="28dp"
+-        android:layout_marginTop="34dp"
+-        android:layout_marginEnd="28dp"
+-        android:background="@drawable/bg_brown_field"
+-        android:drawableEnd="@drawable/email"
+-        android:drawablePadding="12dp"
+-        android:drawableTint="#FFFFFF"
+-        android:hint="Email tài khoản"
+-        android:inputType="textEmailAddress"
+-        android:paddingStart="20dp"
+-        android:paddingEnd="16dp"
+-        android:text="buu@foodapp.vn"
+-        android:textColor="#FFFFFF"
+-        android:textColorHint="#C8E6C9"
+-        android:textSize="17sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/tvAppSlogan" />
+-
+-    <EditText
+-        android:id="@+id/edtLoginPassword"
+-        android:layout_width="0dp"
+-        android:layout_height="60dp"
+-        android:layout_marginStart="28dp"
+-        android:layout_marginTop="16dp"
+-        android:layout_marginEnd="28dp"
+-        android:background="@drawable/bg_brown_field"
+-        android:drawableEnd="@drawable/lock"
+-        android:drawablePadding="12dp"
+-        android:drawableTint="#FFFFFF"
+-        android:hint="Mật khẩu"
+-        android:inputType="textPassword"
+-        android:paddingStart="20dp"
+-        android:paddingEnd="16dp"
+-        android:text="123456"
+-        android:textColor="#FFFFFF"
+-        android:textColorHint="#C8E6C9"
+-        android:textSize="17sp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/edtLoginEmail" />
+-
+-    <Button
+-        android:id="@+id/btnLogin"
+-        android:layout_width="0dp"
+-        android:layout_height="56dp"
+-        android:layout_marginStart="28dp"
+-        android:layout_marginTop="26dp"
+-        android:layout_marginEnd="28dp"
+-        android:backgroundTint="#E65100"
+-        android:text="Đăng nhập"
+-        android:textAllCaps="false"
+-        android:textColor="#FFFFFF"
+-        android:textSize="19sp"
+-        android:textStyle="bold"
+-        app:cornerRadius="28dp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/edtLoginPassword" />
+-
+-    <Button
+-        android:id="@+id/btnRegisterDialog"
+-        android:layout_width="0dp"
+-        android:layout_height="52dp"
+-        android:layout_marginStart="28dp"
+-        android:layout_marginTop="12dp"
+-        android:layout_marginEnd="28dp"
+-        android:backgroundTint="#2E7D32"
+-        android:text="Đăng ký tài khoản mua hàng"
+-        android:textAllCaps="false"
+-        android:textColor="#FFFFFF"
+-        android:textSize="16.5sp"
+-        android:textStyle="bold"
+-        app:cornerRadius="26dp"
+-        app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintStart_toStartOf="parent"
+-        app:layout_constraintTop_toBottomOf="@id/btnLogin" />
+-
+-</androidx.constraintlayout.widget.ConstraintLayout>
++<?xml version="1.0" encoding="utf-8"?>
++<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:id="@+id/main"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="#F1F8E9"
++    android:fillViewport="true">
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:gravity="center_horizontal"
++        android:orientation="vertical"
++        android:paddingStart="28dp"
++        android:paddingTop="40dp"
++        android:paddingEnd="28dp"
++        android:paddingBottom="32dp">
++
++        <TextView
++            android:id="@+id/tvLogoEmoji"
++            android:layout_width="104dp"
++            android:layout_height="104dp"
++            android:background="@drawable/radius"
++            android:elevation="4dp"
++            android:gravity="center"
++            android:text="🍉"
++            android:textSize="48sp" />
++
++        <TextView
++            android:id="@+id/tvAppName"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            android:text="TRÁI CÂY CẮT SẴN"
++            android:textColor="#1B5E20"
++            android:textSize="27sp"
++            android:textStyle="bold" />
++
++        <TextView
++            android:id="@+id/tvAppSlogan"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="4dp"
++            android:gravity="center"
++            android:text="Gọt sẵn tươi ngon • Tặng kèm muối chấm • Giao lạnh 30p"
++            android:textColor="#33691E"
++            android:textSize="13.5sp" />
++
++        <EditText
++            android:id="@+id/edtLoginEmail"
++            android:layout_width="match_parent"
++            android:layout_height="58dp"
++            android:layout_marginTop="28dp"
++            android:autofillHints="emailAddress"
++            android:background="@drawable/bg_brown_field"
++            android:drawableEnd="@drawable/email"
++            android:drawablePadding="12dp"
++            android:drawableTint="#FFFFFF"
++            android:hint="Email tài khoản"
++            android:imeOptions="actionNext"
++            android:inputType="textEmailAddress"
++            android:maxLines="1"
++            android:paddingStart="20dp"
++            android:paddingEnd="16dp"
++            android:textColor="#FFFFFF"
++            android:textColorHint="#C8E6C9"
++            android:textSize="16sp" />
++
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="58dp"
++            android:layout_marginTop="14dp"
++            android:background="@drawable/bg_brown_field"
++            android:gravity="center_vertical"
++            android:orientation="horizontal"
++            android:paddingStart="20dp"
++            android:paddingEnd="10dp">
++
++            <EditText
++                android:id="@+id/edtLoginPassword"
++                android:layout_width="0dp"
++                android:layout_height="match_parent"
++                android:layout_weight="1"
++                android:autofillHints="password"
++                android:background="@android:color/transparent"
++                android:hint="Mật khẩu"
++                android:imeOptions="actionDone"
++                android:inputType="textPassword"
++                android:maxLines="1"
++                android:textColor="#FFFFFF"
++                android:textColorHint="#C8E6C9"
++                android:textSize="16sp" />
++
++            <TextView
++                android:id="@+id/btnToggleLoginPassword"
++                android:layout_width="wrap_content"
++                android:layout_height="44dp"
++                android:clickable="true"
++                android:contentDescription="Hiện hoặc ẩn mật khẩu"
++                android:focusable="true"
++                android:gravity="center"
++                android:paddingStart="10dp"
++                android:paddingEnd="10dp"
++                android:text="Hiện"
++                android:textColor="#C8E6C9"
++                android:textSize="13.5sp"
++                android:textStyle="bold" />
++        </LinearLayout>
++
++        <CheckBox
++            android:id="@+id/cbRememberEmail"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="10dp"
++            android:buttonTint="#1B5E20"
++            android:checked="true"
++            android:text="Ghi nhớ email đăng nhập trên thiết bị này"
++            android:textColor="#1B5E20"
++            android:textSize="14sp" />
++
++        <TextView
++            android:id="@+id/tvLoginError"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:background="#FFEBEE"
++            android:padding="10dp"
++            android:textColor="#B71C1C"
++            android:textSize="13.5sp"
++            android:textStyle="bold"
++            android:visibility="gone" />
++
++        <ProgressBar
++            android:id="@+id/progressLogin"
++            android:layout_width="32dp"
++            android:layout_height="32dp"
++            android:layout_marginTop="10dp"
++            android:indeterminateTint="#2E7D32"
++            android:visibility="gone" />
++
++        <Button
++            android:id="@+id/btnLogin"
++            android:layout_width="match_parent"
++            android:layout_height="56dp"
++            android:layout_marginTop="18dp"
++            android:backgroundTint="#E65100"
++            android:text="Đăng nhập"
++            android:textAllCaps="false"
++            android:textColor="#FFFFFF"
++            android:textSize="18sp"
++            android:textStyle="bold"
++            app:cornerRadius="28dp" />
++
++        <Button
++            android:id="@+id/btnRegisterDialog"
++            android:layout_width="match_parent"
++            android:layout_height="52dp"
++            android:layout_marginTop="12dp"
++            android:backgroundTint="#2E7D32"
++            android:text="Đăng ký tài khoản mua hàng"
++            android:textAllCaps="false"
++            android:textColor="#FFFFFF"
++            android:textSize="16sp"
++            android:textStyle="bold"
++            app:cornerRadius="26dp" />
++
++    </LinearLayout>
++
++</ScrollView>
+diff --git a/lltmobile-app-trai-cay-ai/app/src/test/java/com/example/foodappproject/AuthSecurityUnitTest.java b/lltmobile-app-trai-cay-ai/app/src/test/java/com/example/foodappproject/AuthSecurityUnitTest.java
+new file mode 100644
+index 0000000..8eb4ed8
+--- /dev/null
++++ b/lltmobile-app-trai-cay-ai/app/src/test/java/com/example/foodappproject/AuthSecurityUnitTest.java
+@@ -0,0 +1,63 @@
++package com.example.foodappproject;
++
++import org.junit.Test;
++
++import static org.junit.Assert.*;
++
++/**
++ * Unit test cho các lớp validation và bảo mật mật khẩu của phân hệ Thành viên 1.
++ */
++public class AuthSecurityUnitTest {
++
++    @Test
++    public void emailValidation_handlesValidInvalidAndAdminAlias() {
++        assertNull(AuthValidator.validateEmail("user@example.com", false));
++        assertNull(AuthValidator.validateEmail("  USER@Example.VN ", false));
++        assertNotNull(AuthValidator.validateEmail("", false));
++        assertNotNull(AuthValidator.validateEmail("khong-phai-email", false));
++        assertNotNull(AuthValidator.validateEmail("admin", false));
++        assertNull(AuthValidator.validateEmail("admin", true));
++    }
++
++    @Test
++    public void fullNameAndPhoneValidation_enforceRules() {
++        assertNotNull(AuthValidator.validateFullName(""));
++        assertNotNull(AuthValidator.validateFullName("A"));
++        assertNull(AuthValidator.validateFullName("Nguyễn Văn An"));
++
++        assertNull(AuthValidator.validatePhone(""));
++        assertNull(AuthValidator.validatePhone("0352847621"));
++        assertNull(AuthValidator.validatePhone("+84 352 847 621"));
++        assertNotNull(AuthValidator.validatePhone("12345"));
++        assertNotNull(AuthValidator.validatePhone("090abc1234"));
++    }
++
++    @Test
++    public void passwordValidation_enforcesLengthAndConfirmation() {
++        assertNotNull(AuthValidator.validateNewPassword(""));
++        assertNotNull(AuthValidator.validateNewPassword("12345"));
++        assertNotNull(AuthValidator.validateNewPassword(" 123456"));
++        assertNull(AuthValidator.validateNewPassword("123456"));
++        assertNull(AuthValidator.validateNewPassword("FreshCut@2026"));
++
++        assertNotNull(AuthValidator.validateConfirmPassword("123456", ""));
++        assertNotNull(AuthValidator.validateConfirmPassword("123456", "654321"));
++        assertNull(AuthValidator.validateConfirmPassword("123456", "123456"));
++    }
++
++    @Test
++    public void passwordSecurity_hashesWithUniqueSaltAndVerifiesCorrectly() {
++        String hash1 = PasswordSecurity.hashPassword("Secret123");
++        String hash2 = PasswordSecurity.hashPassword("Secret123");
++
++        assertNotEquals(hash1, hash2);
++        assertFalse(hash1.contains("Secret123"));
++        assertTrue(hash1.startsWith("sha256v1$"));
++
++        assertTrue(PasswordSecurity.verifyPassword("Secret123", hash1));
++        assertTrue(PasswordSecurity.verifyPassword("Secret123", hash2));
++        assertFalse(PasswordSecurity.verifyPassword("WrongPass", hash1));
++        assertFalse(PasswordSecurity.verifyPassword("Secret123", "plaintext"));
++        assertFalse(PasswordSecurity.verifyPassword("", hash1));
++    }
++}
+-- 
+2.34.1
+

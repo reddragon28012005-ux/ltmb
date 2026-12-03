@@ -1,0 +1,13 @@
+{
+  "name": "freshcut-android-backend-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Workspace runner for FreshCut Android backend REST API and Web Admin portal",
+  "scripts": {
+    "dev": "node lltmobile-app-trai-cay-ai/backend-api/server.js",
+    "start": "node lltmobile-app-trai-cay-ai/backend-api/server.js",
+    "build": "node --check lltmobile-app-trai-cay-ai/backend-api/authService.js && node --check lltmobile-app-trai-cay-ai/backend-api/server.js",
+    "lint": "node --check lltmobile-app-trai-cay-ai/backend-api/authService.js && node --check lltmobile-app-trai-cay-ai/backend-api/server.js",
+    "test": "npm --prefix lltmobile-app-trai-cay-ai/backend-api test"
+  }
+}

@@ -11,22 +11,22 @@
       "name": "Admin Quản Trị",
       "email": "admin@fruit.vn",
       "phone": "0352847621",
-      "password": "admin123",
-      "role": "ADMIN"
+      "role": "ADMIN",
+      "passwordHash": "scrypt$6523aa0b3bdfb063c41f3900c2cb549b$84c2918cba9b9cc809cff0f8b2745ed5500392e8aa3784049ac1a167c0eee1509b9604768c54f246224537571cfe9f5173737f9bf450d4a320a65d0862550407"
     },
     {
       "name": "Pham Ngoc Thanh Phong",
       "email": "buu@foodapp.vn",
       "phone": "0352847621",
-      "password": "123456",
-      "role": "CUSTOMER"
+      "role": "CUSTOMER",
+      "passwordHash": "scrypt$170ccb100551c83043cd72d07474d477$87e94053974c62b353ff03ee54046a4f6f5d7e3e33ef0f4d487131c575537281231c0f331a499d4f85471e721648df71f4bc133f589bae7e1302c8196add0f67"
     },
     {
       "name": "pham ngoc thanh phong",
       "email": "sphong2161857@gmail.com",
       "phone": "0352947621",
-      "password": "123456",
-      "role": "CUSTOMER"
+      "role": "CUSTOMER",
+      "passwordHash": "scrypt$bb2b66d256b6c764a13ad902fe9c303e$a4e7e9df8e41819c12bce379b65af58ceb8c77a5d8b8d570c7e1989a5703f44149cec2bdbd456301554126601fb3f59bd175fea44ef8300bc95d08cd14f0b285"
     }
   ],
   "fruits": [
